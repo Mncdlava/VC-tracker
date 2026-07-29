@@ -33,6 +33,12 @@ LOOKBACK_HOURS = 24
 PRUNE_AFTER_DAYS = 30
 DEDUP_LOOKBACK_DAYS = 7
 
+# The exact-URL duplicate check runs over every recent entry (it is free), but the
+# LLM "is this the same story?" comparison only sees the most recent N. Sending the
+# model a very long candidate list degrades its accuracy and costs more, and near
+# all cross-outlet duplicates are reported within a day or two of each other.
+DEDUP_MAX_LLM_CANDIDATES = 40
+
 ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY")
 CLAUDE_MODEL = "claude-haiku-4-5-20251001"
 
@@ -123,37 +129,54 @@ def create_notion_page(company, sector, summary, source_url):
 
 
 def fetch_recent_valider_entries():
-    """Pull 'À valider' rows from the last DEDUP_LOOKBACK_DAYS, for duplicate checking."""
+    """Pull 'À valider' rows from the last DEDUP_LOOKBACK_DAYS, for duplicate checking.
+
+    Notion returns at most 100 rows per request, so this pages through the whole
+    result set (same start_cursor pattern as get_companies.fetch_all_pages).
+    Without paging, anything past row 100 was invisible to the duplicate check
+    and duplicates slipped through.
+
+    Results come back newest-first so that callers which only look at the first
+    N entries (see DEDUP_MAX_LLM_CANDIDATES) see the most recent ones.
+    """
     cutoff = (datetime.now(timezone.utc) - timedelta(days=DEDUP_LOOKBACK_DAYS)).date().isoformat()
 
-    response = requests.post(
-        f"https://api.notion.com/v1/data_sources/{NOTION_DATA_SOURCE_ID}/query",
-        headers={
-            "Authorization": f"Bearer {NOTION_API_KEY}",
-            "Notion-Version": NOTION_VERSION,
-            "Content-Type": "application/json",
-        },
-        json={
-            "filter": {"property": "Date détection", "date": {"on_or_after": cutoff}},
-            "page_size": 100,
-        },
-        timeout=30,
-    )
-    response.raise_for_status()
+    payload = {
+        "filter": {"property": "Date détection", "date": {"on_or_after": cutoff}},
+        "sorts": [{"property": "Date détection", "direction": "descending"}],
+        "page_size": 100,
+    }
 
     entries = []
-    for page in response.json()["results"]:
-        props = page["properties"]
-        name = "".join(t["plain_text"] for t in props.get("Nom", {}).get("title", []))
-        summary = "".join(t["plain_text"] for t in props.get("Résumé", {}).get("rich_text", []))
-        source_text = "".join(t["plain_text"] for t in props.get("Source", {}).get("rich_text", []))
-        entries.append({
-            "page_id": page["id"],
-            "name": name,
-            "summary": summary,
-            "source_text": source_text,
-        })
-    return entries
+    while True:
+        response = requests.post(
+            f"https://api.notion.com/v1/data_sources/{NOTION_DATA_SOURCE_ID}/query",
+            headers={
+                "Authorization": f"Bearer {NOTION_API_KEY}",
+                "Notion-Version": NOTION_VERSION,
+                "Content-Type": "application/json",
+            },
+            json=payload,
+            timeout=30,
+        )
+        response.raise_for_status()
+        data = response.json()
+
+        for page in data["results"]:
+            props = page["properties"]
+            name = "".join(t["plain_text"] for t in props.get("Nom", {}).get("title", []))
+            summary = "".join(t["plain_text"] for t in props.get("Résumé", {}).get("rich_text", []))
+            source_text = "".join(t["plain_text"] for t in props.get("Source", {}).get("rich_text", []))
+            entries.append({
+                "page_id": page["id"],
+                "name": name,
+                "summary": summary,
+                "source_text": source_text,
+            })
+
+        if not data.get("has_more"):
+            return entries
+        payload["start_cursor"] = data["next_cursor"]
 
 
 def find_duplicate(title, summary, source_url, recent_entries):
@@ -168,9 +191,16 @@ def find_duplicate(title, summary, source_url, recent_entries):
             return candidate["page_id"]
 
     # Ask Claude whether this is the same underlying story, just reported differently.
+    # Only the most recent N go into the prompt - a long candidate list makes the
+    # model less accurate. recent_entries is ordered newest-first.
+    # NOTE: the number the model replies with indexes into llm_candidates, NOT into
+    # recent_entries. Indexing into the wrong list would attach an article to the
+    # wrong company, so both the prompt and the lookup below must use llm_candidates.
+    llm_candidates = recent_entries[:DEDUP_MAX_LLM_CANDIDATES]
+
     candidates_text = "\n".join(
         f"{i + 1}. {candidate['name']}: {candidate['summary']}"
-        for i, candidate in enumerate(recent_entries)
+        for i, candidate in enumerate(llm_candidates)
     )
 
     prompt = f"""Here is a new article:
@@ -204,8 +234,8 @@ outlet)? Reply with ONLY the number of the matching entry (e.g. "3") or \
 
     if answer.isdigit():
         idx = int(answer) - 1
-        if 0 <= idx < len(recent_entries):
-            return recent_entries[idx]["page_id"]
+        if 0 <= idx < len(llm_candidates):
+            return llm_candidates[idx]["page_id"]
 
     return None
 
@@ -414,7 +444,12 @@ def main():
                             summary=result.get("summary", ""),
                             source_url=entry.link,
                         )
-                        recent_entries.append({
+                        # Insert at the front, not the back: recent_entries is
+                        # ordered newest-first and only the first
+                        # DEDUP_MAX_LLM_CANDIDATES reach the model. A story just
+                        # created in this same run is among the likeliest
+                        # duplicates, so it must not fall outside that window.
+                        recent_entries.insert(0, {
                             "page_id": created["id"],
                             "name": result.get("company", "") or entry.link,
                             "summary": result.get("summary", ""),
