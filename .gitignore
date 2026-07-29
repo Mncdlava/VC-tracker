@@ -1,0 +1,56 @@
+# ---------------------------------------------------------------
+# SECRETS - never commit these
+# ---------------------------------------------------------------
+# Real API keys (Anthropic + both Notion integration secrets).
+# .env.example IS committed - it is a safe template with fake values.
+.env
+.env.*
+!.env.example
+
+# Common secret-file names, in case any are added later
+*.pem
+*.key
+credentials.json
+secrets.json
+
+
+# ---------------------------------------------------------------
+# LOCAL STATE - machine-specific, regenerated on each run
+# ---------------------------------------------------------------
+# Memory of which articles were already processed. Local to this
+# machine; committing it would cause confusing merge conflicts.
+seen_articles.json
+
+# Output of the scheduled 8am run, overwritten every run.
+run.log
+*.log
+
+
+# ---------------------------------------------------------------
+# GENERATED OUTPUT / BUSINESS DATA
+# ---------------------------------------------------------------
+# Snapshot export of the private "Entreprises" Notion database.
+# Confidential pipeline data, and regenerable via get_companies.py.
+companies.json
+
+
+# ---------------------------------------------------------------
+# PYTHON
+# ---------------------------------------------------------------
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+env/
+
+
+# ---------------------------------------------------------------
+# EDITOR / OS
+# ---------------------------------------------------------------
+.DS_Store
+.vscode/
+.idea/
+
+# Claude Code local-only settings (shared config may be committed)
+.claude/settings.local.json
