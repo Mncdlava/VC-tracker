@@ -24,7 +24,6 @@ FEEDS = [
     "https://www.eu-startups.com/feed/",
     "https://www.maddyness.com/feed/",
     "https://a16z.substack.com/feed",
-    "https://medium.com/feed/kima-ventures",
     "https://scalingeurope.substack.com/feed",
 ]
 
