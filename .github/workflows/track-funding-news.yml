@@ -1,0 +1,86 @@
+name: Track funding news
+
+on:
+  schedule:
+    # Times are UTC. France is UTC+2 in summer (CEST) and UTC+1 in winter (CET),
+    # so these land at 08:00/18:00 local in summer and 07:00/17:00 in winter.
+    - cron: "0 6 * * *"
+    - cron: "0 16 * * *"
+  # Lets you run it on demand from the Actions tab - useful for testing.
+  workflow_dispatch:
+
+# The job only reads the repo; it never pushes back to it.
+permissions:
+  contents: read
+
+# If a run is somehow still going when the next one fires, let the first finish
+# rather than running two copies against the same Notion database at once.
+concurrency:
+  group: track-funding-news
+  cancel-in-progress: false
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Check out the code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      # Each GitHub run gets a brand-new machine, so seen_articles.json would be
+      # empty every time and every article would be re-sent to Claude. The cache
+      # carries that file between runs. `key` is unique per run so each run saves
+      # a fresh copy; `restore-keys` finds the most recent previous one.
+      # If the cache is ever missed, nothing breaks - the Notion duplicate check
+      # still prevents duplicate rows, the run just costs a few extra API calls.
+      - name: Restore processed-articles memory
+        uses: actions/cache@v4
+        with:
+          path: seen_articles.json
+          key: seen-articles-${{ github.run_id }}
+          restore-keys: |
+            seen-articles-
+
+      - name: Run the tracker
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          NOTION_API_KEY: ${{ secrets.NOTION_API_KEY }}
+          # Not a secret - this is just the "À valider" database identifier.
+          NOTION_DATA_SOURCE_ID: 9e34d9b4-749c-4af2-aef0-b78225bb37c0
+        # pipefail so a crash still fails the job even though output is piped.
+        shell: bash
+        run: set -o pipefail && python track_funding_news.py 2>&1 | tee run.log
+
+      # Puts the run's summary line straight on the Actions run page, so you can
+      # see what happened without opening the logs.
+      - name: Show summary
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo '### Funding tracker run'
+            echo '```'
+            grep '^Summary:' run.log || echo 'No summary line - the run failed early.'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # Keeps the full output downloadable from the run page for 30 days, so a
+      # failed or empty run can be diagnosed after the fact.
+      - name: Upload run log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: run-log-${{ github.run_id }}
+          path: run.log
+          if-no-files-found: ignore
+          retention-days: 30
