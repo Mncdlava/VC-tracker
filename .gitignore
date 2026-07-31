@@ -21,6 +21,10 @@ secrets.json
 # machine; committing it would cause confusing merge conflicts.
 seen_articles.json
 
+# Per-feed health record (last seen article date, counts). Same reasoning:
+# runtime state, differs between your Mac and the GitHub runner.
+feed_health.json
+
 # Output of the scheduled 8am run, overwritten every run.
 run.log
 *.log

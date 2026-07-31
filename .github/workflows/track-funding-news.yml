@@ -43,12 +43,18 @@ jobs:
       # a fresh copy; `restore-keys` finds the most recent previous one.
       # If the cache is ever missed, nothing breaks - the Notion duplicate check
       # still prevents duplicate rows, the run just costs a few extra API calls.
-      - name: Restore processed-articles memory
+      # feed_health.json MUST be cached alongside seen_articles.json. It records
+      # when each feed last published; without it the record resets every run and
+      # the "silent for 30+ days" check could never fire.
+      - name: Restore processed-articles memory and feed health
         uses: actions/cache@v6
         with:
-          path: seen_articles.json
-          key: seen-articles-${{ github.run_id }}
+          path: |
+            seen_articles.json
+            feed_health.json
+          key: tracker-state-${{ github.run_id }}
           restore-keys: |
+            tracker-state-
             seen-articles-
 
       - name: Run the tracker

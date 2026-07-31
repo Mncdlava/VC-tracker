@@ -1,3 +1,14 @@
-feedparser
-requests
-python-dotenv
+# Pinned to exact versions so a future release cannot silently change behaviour.
+#
+# These are deliberately NOT the newest releases. As of July 2026 the latest
+# feedparser (6.0.14), requests (2.34.2) and python-dotenv (1.2.2) all require
+# Python >= 3.10, and the Mac this project runs on locally has Python 3.9.
+# The versions below are the newest that still work on both 3.9 (local manual
+# runs) and 3.12 (the GitHub Actions runner).
+#
+# To upgrade: bump a version here, run the script with --dry-run, and check it
+# still works on whichever Python you use locally.
+
+feedparser==6.0.12
+requests==2.32.5
+python-dotenv==1.2.1

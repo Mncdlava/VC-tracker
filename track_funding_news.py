@@ -29,6 +29,13 @@ FEEDS = [
 ]
 
 SEEN_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "seen_articles.json")
+FEED_HEALTH_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "feed_health.json")
+
+# A feed whose newest article is older than this is treated as dead or broken.
+# Measured against the article's own publication date, not against whether our
+# 24h window happened to catch anything - a quiet day is normal, a feed whose
+# most recent post is from 2024 is not.
+FEED_STALE_AFTER_DAYS = 30
 LOOKBACK_HOURS = 24
 PRUNE_AFTER_DAYS = 30
 DEDUP_LOOKBACK_DAYS = 7
@@ -455,6 +462,100 @@ def save_seen(seen):
         json.dump(seen, f, indent=2)
 
 
+def load_feed_health():
+    if not os.path.exists(FEED_HEALTH_FILE):
+        return {}
+    try:
+        with open(FEED_HEALTH_FILE, "r") as f:
+            return json.load(f)
+    except (ValueError, OSError):
+        # A corrupt health file must never stop the run - it is diagnostics only.
+        return {}
+
+
+def save_feed_health(health):
+    with open(FEED_HEALTH_FILE, "w") as f:
+        json.dump(health, f, indent=2, sort_keys=True)
+
+
+def update_feed_health(health, feed_stats):
+    """Fold this run's stats into the persisted per-feed record."""
+    now_iso = datetime.now(timezone.utc).isoformat()
+
+    for feed_url, stats in feed_stats.items():
+        record = health.get(feed_url, {})
+        record["last_run_at"] = now_iso
+        record["last_entry_count"] = stats["entry_count"]
+        record["last_new_count"] = stats["new_count"]
+
+        if stats["ok"]:
+            record["last_fetch_ok_at"] = now_iso
+            record["last_error"] = None
+            # Keep the newest publication date ever observed. Feeds occasionally
+            # drop older items or briefly serve a truncated list; taking the max
+            # stops a blip from making a healthy feed look stale.
+            previous = record.get("latest_article_at")
+            current = stats["latest_article_at"]
+            if current and (previous is None or current > previous):
+                record["latest_article_at"] = current
+        else:
+            record["last_error"] = stats["error"]
+
+        health[feed_url] = record
+
+    # Drop feeds that are no longer in FEEDS, so the file mirrors the config.
+    return {url: rec for url, rec in health.items() if url in set(FEEDS)}
+
+
+def report_feed_health(health, feed_stats):
+    """Print per-feed counts for this run, then loudly flag anything stale."""
+    print("Feed health:")
+    now = datetime.now(timezone.utc)
+    problems = []
+
+    for feed_url in FEEDS:
+        stats = feed_stats.get(feed_url, {})
+        record = health.get(feed_url, {})
+
+        if not stats.get("ok", False):
+            problems.append(f"{feed_url}\n      UNREACHABLE this run: {stats.get('error')}")
+            print(f"  {feed_url}\n      FETCH FAILED")
+            continue
+
+        latest_iso = record.get("latest_article_at")
+        age_note = "no dated articles"
+        if latest_iso:
+            try:
+                age_days = (now - datetime.fromisoformat(latest_iso)).days
+                age_note = f"newest article {age_days}d old"
+                if age_days >= FEED_STALE_AFTER_DAYS:
+                    problems.append(
+                        f"{feed_url}\n      nothing published for {age_days} days "
+                        f"(latest: {latest_iso[:10]})"
+                    )
+            except ValueError:
+                age_note = "unparseable date"
+
+        print(
+            f"  {feed_url}\n"
+            f"      {stats['entry_count']} in feed, {stats['new_count']} new this run, {age_note}"
+        )
+
+    if problems:
+        print()
+        print("!" * 72)
+        print(f"!!  {len(problems)} FEED(S) NEED ATTENTION")
+        print("!" * 72)
+        for problem in problems:
+            print(f"  - {problem}")
+        print(
+            "\n  A feed silent for 30+ days has usually moved, died, or gone behind\n"
+            "  a paywall. Check the URL in a browser, then update FEEDS or remove it."
+        )
+        print("!" * 72)
+    print()
+
+
 def prune_seen(seen):
     cutoff = datetime.now(timezone.utc) - timedelta(days=PRUNE_AFTER_DAYS)
     kept = {}
@@ -484,9 +585,17 @@ def is_recent(entry, now):
 
 
 def find_new_articles(seen):
+    """Collect new articles, and per-feed stats for health tracking.
+
+    Returns (new_articles, scanned_count, feed_stats). feed_stats maps each feed
+    URL to what happened this run, including the publication date of the newest
+    article the feed is currently offering - that date, not our own hit count,
+    is what tells us whether a publisher has gone quiet.
+    """
     now = datetime.now(timezone.utc)
     new_articles = []
     scanned_count = 0
+    feed_stats = {}
 
     for feed_url in FEEDS:
         try:
@@ -495,10 +604,24 @@ def find_new_articles(seen):
                 raise parsed.bozo_exception
         except Exception as exc:
             print(f"WARNING: could not read feed {feed_url}: {exc}")
+            feed_stats[feed_url] = {
+                "ok": False,
+                "error": str(exc),
+                "entry_count": 0,
+                "new_count": 0,
+                "latest_article_at": None,
+            }
             continue
+
+        new_from_this_feed = 0
+        latest_article_at = None
 
         scanned_count += len(parsed.entries)
         for entry in parsed.entries:
+            published_at = entry_published_at(entry)
+            if published_at and (latest_article_at is None or published_at > latest_article_at):
+                latest_article_at = published_at
+
             link = getattr(entry, "link", None)
             if not link:
                 continue
@@ -507,8 +630,17 @@ def find_new_articles(seen):
             if not is_recent(entry, now):
                 continue
             new_articles.append(entry)
+            new_from_this_feed += 1
 
-    return new_articles, scanned_count
+        feed_stats[feed_url] = {
+            "ok": True,
+            "error": None,
+            "entry_count": len(parsed.entries),
+            "new_count": new_from_this_feed,
+            "latest_article_at": latest_article_at.isoformat() if latest_article_at else None,
+        }
+
+    return new_articles, scanned_count, feed_stats
 
 
 def _dns_resolves(host, timeout_seconds):
@@ -582,7 +714,12 @@ def main():
         )
 
     seen = prune_seen(load_seen())
-    new_articles, scanned_count = find_new_articles(seen)
+    new_articles, scanned_count, feed_stats = find_new_articles(seen)
+
+    feed_health = update_feed_health(load_feed_health(), feed_stats)
+    report_feed_health(feed_health, feed_stats)
+    if not args.dry_run:
+        save_feed_health(feed_health)
 
     written_count = 0
     duplicate_count = 0
