@@ -39,6 +39,43 @@ DEDUP_LOOKBACK_DAYS = 7
 # all cross-outlet duplicates are reported within a day or two of each other.
 DEDUP_MAX_LLM_CANDIDATES = 40
 
+# Free pre-filter: an article whose title+summary contains none of these is very
+# unlikely to be a funding story, so it is dropped before any paid API call.
+# Deliberately GENEROUS - a false positive just costs one cheap Haiku call, while
+# a false negative silently loses a real funding round. When in doubt, add a word.
+FUNDING_KEYWORDS = (
+    # English - raising
+    "raise", "raises", "raised", "raising", "funding", "fund", "round", "seed",
+    "series", "investment", "invests", "invested", "investor", "backing",
+    "backed by", "led by", "venture", "capital", "secures", "secured", "closes",
+    "closed", "bags", "lands", "nets", "oversubscribed", "valuation", "valued",
+    "grant", "debt", "ipo", "stake", "financing",
+    # Milestone / status wording that signals a round without naming one.
+    # "Kraken Technology hits unicorn status" contains none of the words above.
+    "unicorn", "licorne", "post-money", "pre-money", "term sheet", "war chest",
+    "acquisition", "acquires", "acquired", "acquiert", "rachète", "rachete",
+    "crowdfunding", "subvention", "bpifrance", "recapitalisation",
+    # French
+    "lève", "leve", "levée", "levee", "lèvent", "levent", "financement",
+    "tour de table", "amorçage", "amorcage", "valorisation", "investissement",
+    "investit", "investisseur", "boucle", "décroche", "decroche", "million",
+    "milliard", "fonds", "rachat",
+    # Magnitudes and currency symbols
+    "billion", "€", "$", "£",
+)
+
+# Valid Notion select values. The model is told to use these exactly, but its
+# output is still validated against these sets before sending - an unrecognised
+# select value makes the Notion API reject the whole page with a 400.
+VALID_DEVISES = {"EUR", "USD", "GBP", "Autre"}
+VALID_ROUND_TYPES = {
+    "Pre-seed", "Seed", "Series A", "Series B", "Series C", "Series D",
+    "Series E", "Series F", "Series G", "Bridge", "Extension", "Debt",
+    "Grant", "Secondary", "IPO",
+}
+
+ENTREPRISES_DATA_SOURCE_ID = "383b475f-11a2-8007-aea0-000b80d134ea"
+
 ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY")
 CLAUDE_MODEL = "claude-haiku-4-5-20251001"
 
@@ -60,13 +97,77 @@ Mark is_funding as false for anything that is NOT a startup/company raising capi
 
 CRITICAL - do not hallucinate. Use ONLY facts explicitly stated in the title and summary you \
 are given. Never invent or guess a sector, funding amount, valuation, product, business model, \
-industry, or founder that is not stated in the text. If the sector is not stated, return an \
-empty string for it. Your one-line summary must not add any specifics (like what the company \
-makes) that are not present in the source text.
+industry, investor, round type, or founder that is not stated in the text. If a value is not \
+stated, return an empty string (or null for the amount) for that field. An empty field is \
+always correct when the source is silent; a guessed field is always wrong. Your one-line \
+summary must not add any specifics (like what the company makes) that are not present in the \
+source text.
+
+Field rules:
+- montant: the amount raised, as an ABSOLUTE number in the currency's base unit, digits only, \
+no separators or symbols. "€411 million" -> 411000000. "$1.8bn" -> 1800000000. "£4.65M" -> \
+4650000. Use null if no amount is stated. If the text gives a valuation but no amount raised, \
+montant is null - they are different things.
+- devise: the currency OF THE AMOUNT RAISED. Exactly one of: EUR, USD, GBP, Autre. Empty \
+string if no amount/currency is stated.
+- type_de_tour: exactly one of: Pre-seed, Seed, Series A, Series B, Series C, Series D, \
+Series E, Series F, Series G, Bridge, Extension, Debt, Grant, Secondary, IPO. Use the exact \
+spelling from that list. If the text does not clearly state the round type, use an empty \
+string - do NOT infer a round type from the size of the amount. Do NOT map a round name that \
+is not on the list onto the closest one that is: "pre-Series A", "Series A+" and "seed \
+extension" are NOT "Pre-seed"/"Series A"/"Seed" - if the stated round is not exactly one of \
+the listed options, return an empty string.
+- valorisation_annoncee: the company valuation as written in the text, e.g. "$1.35B" or \
+"€2.4 billion". Empty string if no valuation is stated. This is NOT the amount raised.
+- investisseurs: the investors named in the text, comma-separated, e.g. \
+"Lightspeed (lead), Accel". Empty string if no investor is named. Only names actually present \
+in the text.
 
 Respond with ONLY a single JSON object, no other text, no markdown fences, in this exact shape:
 {"is_funding": true or false, "company": "company name or empty string", \
-"sector": "short sector label or empty string", "summary": "one-line plain-English summary"}"""
+"sector": "short sector label or empty string", "summary": "one-line plain-English summary", \
+"montant": number or null, "devise": "EUR|USD|GBP|Autre or empty string", \
+"type_de_tour": "exact option or empty string", \
+"valorisation_annoncee": "text or empty string", \
+"investisseurs": "text or empty string"}"""
+
+
+# Round names that are real but are NOT any of the VALID_ROUND_TYPES options.
+# If the source says one of these, the round type must be left empty rather than
+# snapped to the nearest listed option ("pre-Series A" is not "Pre-seed").
+AMBIGUOUS_ROUND_PHRASES = ("pre-series", "pre series", "series a+", "series b+", "pre-ipo")
+
+
+def sanitise_round_type(round_type, title, summary):
+    """Drop a round type the source text does not actually support.
+
+    Prompting alone did not stop the model mapping "pre-Series A funding" onto
+    "Pre-seed", which is a different stage. Two code-level checks:
+      1. the source must not use a round name that is absent from our option list
+      2. the chosen option must literally appear in the source text
+    Anything else is blanked - an empty field beats a confidently wrong one.
+    """
+    round_type = (round_type or "").strip()
+    if round_type not in VALID_ROUND_TYPES:
+        return ""
+
+    haystack = f"{title} {summary}".lower()
+    if any(phrase in haystack for phrase in AMBIGUOUS_ROUND_PHRASES):
+        return ""
+    if round_type.lower() not in haystack:
+        return ""
+    return round_type
+
+
+def looks_like_funding_news(title, summary):
+    """Cheap keyword gate so obviously non-funding articles never reach the API.
+
+    Intentionally permissive: this only needs to exclude the clear negatives
+    (opinion pieces, event write-ups, product launches). Anything that squeaks
+    through is still judged properly by classify_article().
+    """
+    haystack = f"{title} {summary}".lower()
+    return any(keyword in haystack for keyword in FUNDING_KEYWORDS)
 
 
 def classify_article(title, summary):
@@ -95,23 +196,106 @@ def classify_article(title, summary):
     if not match:
         raise ValueError(f"No JSON object found in Claude's response: {text!r}")
 
-    return json.loads(match.group(0))
+    result = json.loads(match.group(0))
+
+    # Sanitise here rather than at write time, so --dry-run shows exactly what
+    # would actually be stored.
+    result["type_de_tour"] = sanitise_round_type(
+        result.get("type_de_tour"), title, summary
+    )
+    if (result.get("devise") or "").strip() not in VALID_DEVISES:
+        result["devise"] = ""
+
+    return result
 
 
-def create_notion_page(company, sector, summary, source_url):
-    title_text = company or source_url
+def normalise_company_name(name):
+    """Lowercase + collapse whitespace, so 'Helsing ' matches 'helsing'."""
+    return " ".join((name or "").split()).lower()
+
+
+def fetch_entreprises_index():
+    """Build {normalised company name: page_id} for the Entreprises database.
+
+    Used to populate the 'Entreprise existante' relation. Paginated, since
+    Entreprises is already past 80 rows and Notion caps responses at 100.
+    """
+    index = {}
+    payload = {"page_size": 100}
+
+    while True:
+        response = requests.post(
+            f"https://api.notion.com/v1/data_sources/{ENTREPRISES_DATA_SOURCE_ID}/query",
+            headers={
+                "Authorization": f"Bearer {NOTION_API_KEY}",
+                "Notion-Version": NOTION_VERSION,
+                "Content-Type": "application/json",
+            },
+            json=payload,
+            timeout=30,
+        )
+        response.raise_for_status()
+        data = response.json()
+
+        for page in data["results"]:
+            title_parts = page["properties"].get("Name", {}).get("title", [])
+            name = normalise_company_name("".join(t["plain_text"] for t in title_parts))
+            if name:
+                index.setdefault(name, page["id"])
+
+        if not data.get("has_more"):
+            return index
+        payload["start_cursor"] = data["next_cursor"]
+
+
+def match_entreprise(company, entreprises_index):
+    """Exact (normalised) name match only - deliberately no fuzzy matching.
+
+    A near-match would silently link a funding round to the wrong company, which
+    is worse than leaving the relation empty for you to set by hand.
+    """
+    return entreprises_index.get(normalise_company_name(company))
+
+
+def create_notion_page(result, source_url, entreprise_page_id=None):
+    title_text = result.get("company") or source_url
     today = datetime.now(timezone.utc).date().isoformat()
+
+    properties = {
+        "Nom": {"title": [{"text": {"content": title_text}}]},
+        "Date détection": {"date": {"start": today}},
+        "Résumé": {"rich_text": [{"text": {"content": result.get("summary", "")}}]},
+        "Secteur détecté": {"rich_text": [{"text": {"content": result.get("sector", "")}}]},
+        "Source": {"rich_text": [{"text": {"content": source_url}}]},
+        "Statut": {"select": {"name": "À valider"}},
+        "Valorisation annoncée": {
+            "rich_text": [{"text": {"content": result.get("valorisation_annoncee", "") or ""}}]
+        },
+        "Investisseurs": {
+            "rich_text": [{"text": {"content": result.get("investisseurs", "") or ""}}]
+        },
+    }
+
+    # Only send optional fields when there is a real, valid value. Sending an
+    # unknown select option makes Notion reject the entire page with a 400.
+    montant = result.get("montant")
+    if isinstance(montant, (int, float)) and not isinstance(montant, bool):
+        properties["Montant"] = {"number": montant}
+
+    devise = (result.get("devise") or "").strip()
+    if devise in VALID_DEVISES:
+        properties["Devise"] = {"select": {"name": devise}}
+
+    round_type = (result.get("type_de_tour") or "").strip()
+    if round_type in VALID_ROUND_TYPES:
+        properties["Type de tour"] = {"select": {"name": round_type}}
+
+    if entreprise_page_id:
+        properties["Entreprise existante"] = {"relation": [{"id": entreprise_page_id}]}
 
     payload = {
         "parent": {"type": "data_source_id", "data_source_id": NOTION_DATA_SOURCE_ID},
-        "properties": {
-            "Nom": {"title": [{"text": {"content": title_text}}]},
-            "Date détection": {"date": {"start": today}},
-            "Résumé": {"rich_text": [{"text": {"content": summary}}]},
-            "Secteur détecté": {"rich_text": [{"text": {"content": sector}}]},
-            "Source": {"rich_text": [{"text": {"content": source_url}}]},
-            "Statut": {"select": {"name": "À valider"}},
-        },
+        "properties": properties,
     }
 
     response = requests.post(
@@ -403,8 +587,10 @@ def main():
     written_count = 0
     duplicate_count = 0
     skipped_count = 0
+    prefiltered_count = 0
     error_count = 0
     recent_entries = None  # lazily fetched on first funding article, and kept in sync as we go
+    entreprises_index = None  # lazily fetched on first funding article
 
     print(f"Found {len(new_articles)} new article(s) in the last {LOOKBACK_HOURS}h:\n")
     for entry in new_articles:
@@ -413,6 +599,15 @@ def main():
 
         print(f"- {title}")
         print(f"  {entry.link}")
+
+        # Free keyword gate - skip before spending anything on the API.
+        if not looks_like_funding_news(title, summary):
+            prefiltered_count += 1
+            print("  -> skipped by keyword pre-filter (no API call made)\n")
+            if not args.dry_run:
+                seen[entry.link] = datetime.now(timezone.utc).isoformat()
+            continue
+
         succeeded = False
         try:
             result = classify_article(title, summary)
@@ -421,6 +616,12 @@ def main():
             if result.get("is_funding"):
                 if recent_entries is None:
                     recent_entries = fetch_recent_valider_entries()
+                if entreprises_index is None:
+                    entreprises_index = fetch_entreprises_index()
+
+                entreprise_page_id = match_entreprise(result.get("company", ""), entreprises_index)
+                if entreprise_page_id:
+                    print(f"  -> matches existing Entreprises row: {result.get('company')}")
 
                 dup_page_id = find_duplicate(title, result.get("summary", ""), entry.link, recent_entries)
                 dup_entry = next((e for e in recent_entries if e["page_id"] == dup_page_id), None)
@@ -436,13 +637,35 @@ def main():
                     duplicate_count += 1
                 else:
                     if args.dry_run:
-                        print("  -> (dry run) would create a new Notion page for this\n")
+                        print("  -> (dry run) would create a new Notion page with:")
+                        for label, value in (
+                            ("Nom", result.get("company") or entry.link),
+                            ("Montant", result.get("montant")),
+                            ("Devise", result.get("devise")),
+                            ("Type de tour", result.get("type_de_tour")),
+                            ("Valorisation annoncée", result.get("valorisation_annoncee")),
+                            ("Investisseurs", result.get("investisseurs")),
+                            ("Secteur détecté", result.get("sector")),
+                            ("Entreprise existante", result.get("company") if entreprise_page_id else None),
+                        ):
+                            shown = value if value not in (None, "") else "(empty)"
+                            print(f"       {label}: {shown}")
+                        print()
+                        # Mirror the real path: register this story so a second
+                        # outlet covering it later in the SAME run is reported as
+                        # a duplicate. Without this the preview understates
+                        # deduplication and looks like it creates two rows.
+                        recent_entries.insert(0, {
+                            "page_id": f"dry-run-{len(recent_entries)}",
+                            "name": result.get("company", "") or entry.link,
+                            "summary": result.get("summary", ""),
+                            "source_text": entry.link,
+                        })
                     else:
                         created = create_notion_page(
-                            company=result.get("company", ""),
-                            sector=result.get("sector", ""),
-                            summary=result.get("summary", ""),
+                            result,
                             source_url=entry.link,
+                            entreprise_page_id=entreprise_page_id,
                         )
                         # Insert at the front, not the back: recent_entries is
                         # ordered newest-first and only the first
@@ -479,9 +702,10 @@ def main():
 
     print(
         f"Summary: {scanned_count} articles scanned across {len(FEEDS)} feeds, "
-        f"{len(new_articles)} new, {written_count} written to Notion, "
+        f"{len(new_articles)} new, {prefiltered_count} dropped by keyword pre-filter "
+        f"(no API call), {written_count} written to Notion, "
         f"{duplicate_count} merged into existing entries as duplicates, "
-        f"{skipped_count} skipped as non-funding, {error_count} errors."
+        f"{skipped_count} skipped as non-funding by Claude, {error_count} errors."
     )
 
 
