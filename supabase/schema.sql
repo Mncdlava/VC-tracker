@@ -69,17 +69,27 @@ as $$
   end
 $$;
 
--- Readable money text for the approval panel, e.g. "20000000 EUR (2026-07-01)".
-create or replace function public.format_money(p_amount numeric, p_currency text, p_date date)
+-- Readable text for one figure, used by the approval panel. Makes the
+-- precision visible: "60000000 USD (Jan 2026)", "~60000000 USD",
+-- "8000000000–15000000000 USD", "850000000+ USD", "up to 20".
+create or replace function public.format_figure(
+  p_min numeric, p_max numeric, p_is_estimate boolean, p_currency text, p_as_of date
+)
 returns text
 language sql
 immutable
 as $$
-  select case when p_amount is null then null
-              else trim_scale(p_amount)::text
-                   || coalesce(' ' || p_currency, '')
-                   || coalesce(' (' || p_date::text || ')', '')
+  select case
+           when p_min is null and p_max is null then null
+           when p_min = p_max then
+             case when p_is_estimate then '~' else '' end || trim_scale(p_min)::text
+           when p_min is not null and p_max is not null then
+             trim_scale(p_min)::text || '–' || trim_scale(p_max)::text
+           when p_min is not null then trim_scale(p_min)::text || '+'
+           else 'up to ' || trim_scale(p_max)::text
          end
+         || coalesce(' ' || p_currency, '')
+         || coalesce(' (' || to_char(p_as_of, 'Mon YYYY') || ')', '')
 $$;
 
 -- Keeps "updated_at" correct automatically whenever a row is edited.
@@ -127,22 +137,42 @@ create table public.companies (
   hq_country             text,
   website                text,
 
-  -- Each key figure = a real number + its currency + the date it was true.
-  -- Empty means "not disclosed / unknown".
-  valuation_amount       numeric check (valuation_amount >= 0),
+  -- KEY FIGURES - never store an estimate as if it were exact.
+  -- Each figure has a LOWEST and a HIGHEST value plus an "estimate" flag:
+  --   "$4.1B"      -> min 4.1B, max 4.1B, estimate no
+  --   "~$60M"      -> min 60M,  max 60M,  estimate yes
+  --   "$8-15B"     -> min 8B,   max 15B,  estimate yes
+  --   "$850M+"     -> min 850M, max empty (= "at least")
+  --   "<20 people" -> min empty, max 20  (= "fewer than")
+  -- Both empty = not disclosed / unknown.
+  -- "_as_of" = the MONTH the figure was true. Always the 1st of the month,
+  -- because sources rarely give the exact day; shown as "Jan 2026".
+  valuation_min          numeric check (valuation_min >= 0),
+  valuation_max          numeric check (valuation_max >= 0),
+  valuation_is_estimate  boolean not null default false,
   valuation_currency     text check (valuation_currency in ('EUR', 'USD', 'GBP', 'Autre')),
-  valuation_date         date,
-  funding_total_amount   numeric check (funding_total_amount >= 0),
-  funding_total_currency text check (funding_total_currency in ('EUR', 'USD', 'GBP', 'Autre')),
-  funding_total_date     date,
-  arr_amount             numeric check (arr_amount >= 0),
+  valuation_as_of        date check (extract(day from valuation_as_of) = 1),
+
+  funding_total_min         numeric check (funding_total_min >= 0),
+  funding_total_max         numeric check (funding_total_max >= 0),
+  funding_total_is_estimate boolean not null default false,
+  funding_total_currency    text check (funding_total_currency in ('EUR', 'USD', 'GBP', 'Autre')),
+  funding_total_as_of       date check (extract(day from funding_total_as_of) = 1),
+
+  arr_min                numeric check (arr_min >= 0),
+  arr_max                numeric check (arr_max >= 0),
+  arr_is_estimate        boolean not null default false,
   arr_currency           text check (arr_currency in ('EUR', 'USD', 'GBP', 'Autre')),
-  arr_date               date,
-  figures_note           text,   -- nuances: "range $8-15B", "market cap", "estimate"
+  arr_as_of              date check (extract(day from arr_as_of) = 1),
+
+  employees_min          integer check (employees_min >= 0),
+  employees_max          integer check (employees_max >= 0),
+  employees_is_estimate  boolean not null default false,
+
+  figures_note           text,   -- context the numbers can't hold: "market cap", "secondary sale"
   figures_source_url     text,   -- evidence for the figures above
 
   investors              text[] not null default '{}',
-  employees_approx       integer check (employees_approx >= 0),
   concurrents            text,
 
   -- PRIVATE columns: never visible to the public (see section 6).
@@ -153,7 +183,13 @@ create table public.companies (
   date_derniere_verif    date,
 
   created_at             timestamptz not null default now(),
-  updated_at             timestamptz not null default now()
+  updated_at             timestamptz not null default now(),
+
+  -- The lowest value can never be above the highest one.
+  constraint valuation_min_le_max     check (valuation_min     <= valuation_max),
+  constraint funding_total_min_le_max check (funding_total_min <= funding_total_max),
+  constraint arr_min_le_max           check (arr_min           <= arr_max),
+  constraint employees_min_le_max     check (employees_min     <= employees_max)
 );
 
 create trigger companies_set_updated_at
@@ -290,7 +326,7 @@ as $$
 declare
   d               public.funding_detections;
   c               public.companies;
-  v_round_date    date;
+  v_round_month   date;
   v_stage         text;
   v_investor      text;
 begin
@@ -304,7 +340,8 @@ begin
     return;   -- no company chosen yet: nothing to compare against
   end if;
 
-  v_round_date := coalesce(d.announced_on, d.created_at::date);
+  -- Company figures are dated by month (see the companies table).
+  v_round_month := date_trunc('month', coalesce(d.announced_on, d.created_at::date))::date;
 
   -- Investors: only ADDED, never removed. One suggestion per new name.
   for v_investor in
@@ -340,32 +377,46 @@ begin
     return next;
   end if;
 
-  -- Valuation: offered whenever the round states one (and it differs).
-  -- Ticked only if the company has no valuation, or this one is newer.
+  -- Valuation: offered whenever the round states one (and it differs from
+  -- what the company already has). The round's valuation is an exact figure
+  -- from the article. Ticked only if the company has no valuation, or the
+  -- round is from a later month than the current valuation.
   if d.valuation_amount is not null
-     and (c.valuation_amount is distinct from d.valuation_amount
-          or c.valuation_currency is distinct from d.valuation_currency) then
+     and not (c.valuation_min is not distinct from d.valuation_amount
+              and c.valuation_max is not distinct from d.valuation_amount
+              and not c.valuation_is_estimate
+              and c.valuation_currency is not distinct from d.valuation_currency) then
     field := 'valuation';
-    current_value := public.format_money(c.valuation_amount, c.valuation_currency, c.valuation_date);
-    suggested_value := public.format_money(d.valuation_amount, d.valuation_currency, v_round_date);
-    ticked_by_default := c.valuation_amount is null
-                         or (c.valuation_date is not null and v_round_date > c.valuation_date);
+    current_value := public.format_figure(c.valuation_min, c.valuation_max, c.valuation_is_estimate,
+                                          c.valuation_currency, c.valuation_as_of);
+    suggested_value := public.format_figure(d.valuation_amount, d.valuation_amount, false,
+                                            d.valuation_currency, v_round_month);
+    ticked_by_default := (c.valuation_min is null and c.valuation_max is null)
+                         or (c.valuation_as_of is not null and v_round_month > c.valuation_as_of);
     reason := case
-      when c.valuation_amount is null then 'The company has no valuation yet'
+      when c.valuation_min is null and c.valuation_max is null then 'The company has no valuation yet'
       when ticked_by_default then 'Newer than the current valuation'
-      when c.valuation_date is null then 'The current valuation has no date - check which is newer'
+      when c.valuation_as_of is null then 'The current valuation has no date - check which is newer'
       else 'Not newer than the current valuation'
     end;
     return next;
   end if;
 
   -- Funding total: "old total + this round", only when currencies match.
-  -- Never ticked by default: news totals often already include this round.
+  -- Both the lowest and the highest value grow by the round amount, so an
+  -- estimate stays an estimate. Never ticked by default: news totals often
+  -- already include this round.
   if d.amount is not null and d.currency is not null
      and (c.funding_total_currency is null or c.funding_total_currency = d.currency) then
     field := 'funding_total';
-    current_value := public.format_money(c.funding_total_amount, c.funding_total_currency, c.funding_total_date);
-    suggested_value := public.format_money(coalesce(c.funding_total_amount, 0) + d.amount, d.currency, v_round_date);
+    current_value := public.format_figure(c.funding_total_min, c.funding_total_max, c.funding_total_is_estimate,
+                                          c.funding_total_currency, c.funding_total_as_of);
+    suggested_value := case
+      when c.funding_total_min is null and c.funding_total_max is null
+        then public.format_figure(d.amount, d.amount, false, d.currency, v_round_month)
+      else public.format_figure(c.funding_total_min + d.amount, c.funding_total_max + d.amount,
+                                c.funding_total_is_estimate, d.currency, v_round_month)
+    end;
     ticked_by_default := false;
     reason := 'Current total + this round. Not ticked: the current total may already include it';
     return next;
@@ -422,7 +473,7 @@ declare
   d             public.funding_detections;
   s             record;
   v_company_id  uuid;
-  v_round_date  date;
+  v_round_month date;
   v_source_url  text;
 begin
   if not public.is_admin() then
@@ -452,19 +503,25 @@ begin
       insert into public.companies (
         name, aliases, stade, secteur, modele_de_revenue, marche_cible,
         hq_city, hq_country, website,
-        valuation_amount, valuation_currency, valuation_date,
-        funding_total_amount, funding_total_currency, funding_total_date,
-        arr_amount, arr_currency, arr_date,
-        figures_note, figures_source_url, investors, employees_approx,
+        valuation_min, valuation_max, valuation_is_estimate, valuation_currency, valuation_as_of,
+        funding_total_min, funding_total_max, funding_total_is_estimate,
+        funding_total_currency, funding_total_as_of,
+        arr_min, arr_max, arr_is_estimate, arr_currency, arr_as_of,
+        employees_min, employees_max, employees_is_estimate,
+        figures_note, figures_source_url, investors,
         concurrents, note, a_creuser, etat, date_derniere_verif
       )
       select
         r.name, coalesce(r.aliases, '{}'), r.stade, r.secteur, r.modele_de_revenue, r.marche_cible,
         r.hq_city, r.hq_country, r.website,
-        r.valuation_amount, r.valuation_currency, r.valuation_date,
-        r.funding_total_amount, r.funding_total_currency, r.funding_total_date,
-        r.arr_amount, r.arr_currency, r.arr_date,
-        r.figures_note, r.figures_source_url, coalesce(r.investors, '{}'), r.employees_approx,
+        r.valuation_min, r.valuation_max, coalesce(r.valuation_is_estimate, false),
+        r.valuation_currency, date_trunc('month', r.valuation_as_of)::date,
+        r.funding_total_min, r.funding_total_max, coalesce(r.funding_total_is_estimate, false),
+        r.funding_total_currency, date_trunc('month', r.funding_total_as_of)::date,
+        r.arr_min, r.arr_max, coalesce(r.arr_is_estimate, false),
+        r.arr_currency, date_trunc('month', r.arr_as_of)::date,
+        r.employees_min, r.employees_max, coalesce(r.employees_is_estimate, false),
+        r.figures_note, r.figures_source_url, coalesce(r.investors, '{}'),
         r.concurrents, r.note, coalesce(r.a_creuser, false), coalesce(r.etat, '{}'), r.date_derniere_verif
       from jsonb_populate_record(null::public.companies, p_new_company) as r
       returning id into v_company_id;
@@ -485,7 +542,7 @@ begin
 
   -- 2. Apply only the ticked updates, using the same suggestions the
   --    dashboard displayed.
-  v_round_date := coalesce(d.announced_on, d.created_at::date);
+  v_round_month := date_trunc('month', coalesce(d.announced_on, d.created_at::date))::date;
   select url into v_source_url
   from public.detection_sources
   where detection_id = d.id
@@ -505,18 +562,26 @@ begin
       update public.companies set stade = s.suggested_value where id = v_company_id;
 
     elsif s.field = 'valuation' and 'valuation' = any(p_apply) then
+      -- The article states one exact valuation.
       update public.companies
-         set valuation_amount   = d.valuation_amount,
-             valuation_currency = d.valuation_currency,
-             valuation_date     = v_round_date,
-             figures_source_url = coalesce(v_source_url, figures_source_url)
+         set valuation_min         = d.valuation_amount,
+             valuation_max         = d.valuation_amount,
+             valuation_is_estimate = false,
+             valuation_currency    = d.valuation_currency,
+             valuation_as_of       = v_round_month,
+             figures_source_url    = coalesce(v_source_url, figures_source_url)
        where id = v_company_id;
 
     elsif s.field = 'funding_total' and 'funding_total' = any(p_apply) then
+      -- No total yet: the total becomes this round. Otherwise both ends of
+      -- the current total grow by the round amount (an open end stays open).
       update public.companies
-         set funding_total_amount   = coalesce(funding_total_amount, 0) + d.amount,
+         set funding_total_min = case when funding_total_min is null and funding_total_max is null
+                                      then d.amount else funding_total_min + d.amount end,
+             funding_total_max = case when funding_total_min is null and funding_total_max is null
+                                      then d.amount else funding_total_max + d.amount end,
              funding_total_currency = d.currency,
-             funding_total_date     = v_round_date,
+             funding_total_as_of    = v_round_month,
              figures_source_url     = coalesce(v_source_url, figures_source_url)
        where id = v_company_id;
 
@@ -633,10 +698,12 @@ create policy "admin has full access" on public.detection_sources
 grant select (
   id, name, stade, secteur, modele_de_revenue, marche_cible,
   hq_city, hq_country, website,
-  valuation_amount, valuation_currency, valuation_date,
-  funding_total_amount, funding_total_currency, funding_total_date,
-  arr_amount, arr_currency, arr_date,
-  figures_note, figures_source_url, investors, employees_approx, concurrents,
+  valuation_min, valuation_max, valuation_is_estimate, valuation_currency, valuation_as_of,
+  funding_total_min, funding_total_max, funding_total_is_estimate,
+  funding_total_currency, funding_total_as_of,
+  arr_min, arr_max, arr_is_estimate, arr_currency, arr_as_of,
+  employees_min, employees_max, employees_is_estimate,
+  figures_note, figures_source_url, investors, concurrents,
   created_at, updated_at
 ) on public.companies to anon;
 
@@ -681,10 +748,12 @@ create view public.public_companies with (security_invoker = true) as
 select
   id, name, stade, secteur, modele_de_revenue, marche_cible,
   hq_city, hq_country, website,
-  valuation_amount, valuation_currency, valuation_date,
-  funding_total_amount, funding_total_currency, funding_total_date,
-  arr_amount, arr_currency, arr_date,
-  figures_note, figures_source_url, investors, employees_approx, concurrents,
+  valuation_min, valuation_max, valuation_is_estimate, valuation_currency, valuation_as_of,
+  funding_total_min, funding_total_max, funding_total_is_estimate,
+  funding_total_currency, funding_total_as_of,
+  arr_min, arr_max, arr_is_estimate, arr_currency, arr_as_of,
+  employees_min, employees_max, employees_is_estimate,
+  figures_note, figures_source_url, investors, concurrents,
   created_at, updated_at
 from public.companies;
 

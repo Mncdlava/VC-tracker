@@ -29,6 +29,30 @@ This folder holds the structure of the database that replaces Notion.
    Only an account marked like this can see private data, approve and reject.
    If you were already logged in somewhere, log out and in again.
 
+## Changing the design while the database is still empty
+
+Run `reset_empty_database.sql` in the SQL Editor, then `schema.sql` again.
+The reset refuses to run if any table contains data, and it does not touch
+your login or admin setting. Once real data is in, design changes need a
+dedicated change script instead.
+
+## How figures are stored
+
+Valuation, total funding, ARR and headcount are never stored as a single
+number that could hide an estimate. Each has a lowest value (`_min`), a
+highest value (`_max`) and an estimate flag (`_is_estimate`):
+
+| Source says | min | max | estimate | Shown as |
+|---|---|---|---|---|
+| $4.1B | 4.1B | 4.1B | no | $4.1B |
+| ~$60M | 60M | 60M | yes | ~$60M |
+| $8–15B | 8B | 15B | yes | $8–15B |
+| $850M+ | 850M | – | yes | $850M+ |
+| <20 people | – | 20 | yes | fewer than 20 |
+
+Currency is a separate column, and `_as_of` is the month the figure was
+true (always the 1st of the month, shown as "Jan 2026").
+
 ## The keys (Project Settings → API)
 
 | Key | Who uses it | Secret? |

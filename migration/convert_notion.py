@@ -123,100 +123,137 @@ def to_number(num_text, unit):
     return value
 
 
-def parse_money(raw, kind):
-    """Return dict(amount, currency, date, note, flags) for one figure.
+APPROX_WORDS = ("~", "≈", "approx", "est.", "estimate", "projected", "environ", "vary", "around")
+AT_LEAST = re.compile(r"\d\s*[a-z€$£]*\s*\+|≥|>|\bat least\b|\bover\b|\bmore than\b|\bplus de\b", re.IGNORECASE)
+AT_MOST = re.compile(r"<|≤|\bless than\b|\bunder\b|\bup to\b|\bmoins de\b", re.IGNORECASE)
+# Words that add nothing beyond the number itself (no need to keep a note).
+FILLER = re.compile(r"\b(levés|levé|raised|arr|total|to|and|pers|people)\b|[\s~≈+<>≥≤–\-.,·$€£()]", re.IGNORECASE)
 
-    kind is 'valuation', 'funding_total' or 'arr' - used to spot values that
-    are a different kind of figure (revenue in the ARR column, one round in
-    the total column...).
+
+def parse_figure(raw, kind):
+    """Turn one Notion figure into lowest / highest / estimate, never inventing
+    a number:
+        "$4.1B"   -> min 4.1B, max 4.1B, estimate no
+        "~$60M"   -> min 60M,  max 60M,  estimate yes
+        "$8-15B"  -> min 8B,   max 15B,  estimate yes
+        "$850M+"  -> min 850M, max None  (at least)
+        "<20"     -> min None, max 20    (fewer than)
+    Returns dict(min, max, is_estimate, currency, as_of, note, flags).
+
+    kind is 'valuation', 'funding_total', 'arr' or 'employees' - used to spot
+    values that are a different kind of figure (revenue in the ARR column...).
     """
     text = clean(raw)
-    out = {"amount": None, "currency": None, "date": None, "note": None, "flags": []}
+    out = {"min": None, "max": None, "is_estimate": False, "currency": None,
+           "as_of": None, "note": None, "flags": []}
     if text.lower().strip(" .*_") in UNKNOWN:
         return out
 
     low = text.lower()
-    out["currency"] = detect_currency(text)
-    out["date"] = detect_date(text)
+    if kind != "employees":
+        out["currency"] = detect_currency(text)
+    out["as_of"] = detect_date(text)
+
+    def note_only(flag):
+        out["currency"] = out["as_of"] = None
+        out["note"] = text
+        out["flags"].append(flag)
+        return out
 
     if kind == "arr" and any(w in low for w in NOT_ARR_WORDS):
-        out["currency"] = out["date"] = None
-        out["note"] = text
-        out["flags"].append("not ARR (revenue/contracts) - kept as note only")
-        return out
+        return note_only("not ARR (revenue/contracts) - kept as note only")
     if kind == "funding_total" and re.search(r"\brev\b|revenue", low):
-        out["currency"] = out["date"] = None
-        out["note"] = text
-        out["flags"].append("not a funding total (revenue) - kept as note only")
-        return out
+        return note_only("not a funding total (revenue) - kept as note only")
 
-    # Strip years so "2026" is not read as an amount.
+    # Strip years so "2026" is not read as an amount, and join "12 000" -> "12000".
     scan = re.sub(r"\b(19|20)\d\d\b", " ", text)
-    found = [(m.group("num"), m.group("unit")) for m in NUMBER.finditer(scan)]
+    scan = re.sub(r"(?<=\d)[ \u202f\u00a0](?=\d{3}\b)", "", scan)
+    matches = list(NUMBER.finditer(scan))
+    found = [(m.group("num"), m.group("unit")) for m in matches]
+    # "at least" / "less than" markers only count around the FIRST number:
+    # in "$330M (2025) / $600M+ trajectory" the "+" belongs to the second one.
+    first_part = scan[:matches[1].start()] if len(matches) > 1 else scan
+    if kind == "employees":
+        found = [(n, None) for n, _ in found]
     if not found:
-        out["note"] = text
-        out["flags"].append("no amount found - kept as note only")
-        out["currency"] = out["date"] = None
-        return out
+        return note_only("no number found - kept as note only")
 
-    # A range: "$8–15B", "€6.5M–€8.7M", "$75M-$100+", "$775M and $1.4B"
     is_range = len(found) >= 2 and re.search(r"\d\s*[A-Za-z€$£]*\s*(–|-|to|and|à)\s*[€$£~]?\s*\d", scan)
     if is_range:
         (n1, u1), (n2, u2) = found[0], found[1]
         u1, u2 = u1 or u2, u2 or u1
-        low_v, high_v = to_number(n1, u1), to_number(n2, u2)
-        if high_v < low_v:
-            low_v, high_v = high_v, low_v
-        if low_v > 0 and high_v / low_v > 2:
-            out["note"] = text
-            out["flags"].append("very wide range - no number stored, kept as note")
-            return out
-        out["amount"] = round((low_v + high_v) / 2)
-        out["flags"].append("range - middle value used")
+        a, b = sorted([to_number(n1, u1), to_number(n2, u2)])
+        out["min"], out["max"], out["is_estimate"] = round(a), round(b), True
+        if scan.rstrip().endswith("+"):          # "$75M-$100M+" = at least 75M
+            out["max"] = None
+            out["flags"].append("range open at the top - stored as 'at least'")
+        else:
+            out["flags"].append("range - both ends kept")
+        if " and " in scan:
+            out["flags"].append("two different figures given - stored as a range")
     else:
         n, u = found[0]
-        out["amount"] = round(to_number(n, u))
+        value = round(to_number(n, u))
+        if AT_MOST.search(first_part):
+            out["max"], out["is_estimate"] = value, True
+        elif AT_LEAST.search(first_part):
+            out["min"], out["is_estimate"] = value, True
+        else:
+            out["min"] = out["max"] = value
+            out["is_estimate"] = any(w in low for w in APPROX_WORDS)
         if len(found) > 1:
             out["flags"].append("several numbers - first one used")
 
-    if out["amount"] is not None and out["amount"] < 1000:
+    biggest = out["max"] or out["min"]
+    if kind != "employees" and biggest is not None and biggest < 1000:
         out["flags"].append("suspiciously small amount (unit missing?)")
-    if out["currency"] is None:
+    if kind != "employees" and out["currency"] is None:
         out["flags"].append("currency not stated")
     if kind == "funding_total" and any(w in low for w in ROUND_WORDS):
         out["flags"].append("may be a single round rather than the total")
 
-    # Keep the original wording whenever it says more than just the amount.
-    plain = re.fullmatch(r"[~≈]?\s*[$€£]?\s*[\d.,\s]+\s*(bn|b|m|k|million|billion|milliards?)?\s*[$€£]?"
-                         r"(\s+(levés|levé|raised|arr|total))?", text, re.IGNORECASE)
-    if not plain:
+    # Keep the original wording when it says more than the figure itself:
+    # extra words ("market cap", "secondaire"), or a year that is not stored
+    # as a month.
+    leftover = FILLER.sub("", NUMBER.sub("", re.sub(r"\b(19|20)\d\d\b", "", text)))
+    has_year_only = re.search(r"\b(19|20)\d\d\b", text) and out["as_of"] is None
+    if re.search(r"[a-zà-ÿ]", leftover, re.IGNORECASE) or has_year_only:
         out["note"] = text
     return out
 
 
-# ---------------------------------------------------------------------------
-# Other conversions
-# ---------------------------------------------------------------------------
+def human(n, kind):
+    """60000000 -> '60M' for the review file."""
+    if n is None:
+        return ""
+    if kind == "employees":
+        return str(int(n))
+    for size, unit in ((1e9, "B"), (1e6, "M"), (1e3, "K")):
+        if n >= size:
+            return f"{n / size:g}{unit}"
+    return f"{n:g}"
 
-def parse_employees(raw):
-    """'~1 000–1 200 pers.' -> 1100 (middle of a range); '<20 pers.' -> 20."""
-    text = clean(raw)
-    if not text or text.lower().strip(" .*_") in UNKNOWN:
-        return None, None, []
-    numbers = [int(re.sub(r"[   ]", "", n))
-               for n in re.findall(r"\d{1,3}(?:[   ]\d{3})+|\d+", text)]
-    if not numbers:
-        return None, text, ["no number found"]
-    flags = []
-    if len(numbers) >= 2:
-        value = round((numbers[0] + numbers[1]) / 2)
-        flags.append("range - middle value used")
+
+def shown_as(f, kind):
+    """How the figure will be displayed: '~60M USD (Jan 2026)', '8B–15B USD'."""
+    lo, hi = f["min"], f["max"]
+    if lo is None and hi is None:
+        return "(unknown)" if not f["note"] else "(unknown - see note)"
+    if lo == hi:
+        text = ("~" if f["is_estimate"] else "") + human(lo, kind)
+    elif lo is not None and hi is not None:
+        text = f"{human(lo, kind)}–{human(hi, kind)}"
+    elif lo is not None:
+        text = f"{human(lo, kind)}+"
     else:
-        value = numbers[0]
-    note = text if (len(numbers) >= 2 or "<" in text or "+" in text) else None
-    if "<" in text:
-        flags.append("'less than' - upper bound used")
-    return value, note, flags
+        text = f"fewer than {human(hi, kind)}" if kind == "employees" else f"up to {human(hi, kind)}"
+    if f["currency"]:
+        text += " " + f["currency"]
+    elif kind != "employees":
+        text += " (currency?)"
+    if f["as_of"]:
+        text += " (" + date.fromisoformat(f["as_of"]).strftime("%b %Y") + ")"
+    return text
 
 
 CITY_COUNTRY = {
@@ -238,26 +275,28 @@ NO_LOCATION = {"remote", "Everywhere"}
 
 
 def parse_location(raw):
-    """Pick ONE headquarters (city, country) from the Localisation list."""
+    """Headquarters (city, country) from the Localisation list.
+
+    Only filled when Notion lists exactly one place: with several places,
+    Notion does not say which is the headquarters, so the HQ is left empty
+    (rather than guessed) and the full list goes into the private note.
+    """
     try:
         values = json.loads(raw) if raw else []
     except ValueError:
         values = []
     flags, note = [], None
-    usable = [v for v in values if v not in NO_LOCATION]
-    # Prefer a real city over a country-only value.
-    usable.sort(key=lambda v: CITY_COUNTRY.get(v, (None, None))[0] is None)
     city = country = None
-    if usable:
-        city, country = CITY_COUNTRY.get(usable[0], (usable[0], None))
-        if usable[0] == "Cambridge":
+    if len(values) == 1 and values[0] not in NO_LOCATION:
+        city, country = CITY_COUNTRY.get(values[0], (values[0], None))
+        if values[0] == "Cambridge":
             flags.append("Cambridge: UK or US? country left empty")
-        if usable[0] == "Frieburg":
+        if values[0] == "Frieburg":
             flags.append("spelling fixed: Frieburg -> Freiburg")
-    if len(values) > 1:
-        flags.append("several locations - first city kept as HQ")
+    elif len(values) > 1:
+        flags.append("several locations - HQ left empty, list kept in the note")
         note = "Locations listed in Notion: " + ", ".join(values)
-    elif values and not usable:
+    elif values:
         note = "Location in Notion: " + values[0]
     return city, country, note, flags
 
@@ -328,6 +367,20 @@ def outlet_of(url):
     return OUTLETS.get(host, host)
 
 
+def detection_valuation(raw):
+    """A detection holds ONE valuation number: kept only when the article gives
+    a single, non-estimated figure; anything else stays in the AI snapshot."""
+    f = parse_figure(raw or "", "valuation")
+    out = {"amount": None, "currency": f["currency"], "flags": list(f["flags"])}
+    if f["min"] is not None and f["min"] == f["max"] and not f["is_estimate"]:
+        out["amount"] = f["min"]
+    elif f["min"] is not None or f["max"] is not None:
+        out["flags"].append("not a single exact valuation - not stored as a number")
+    if out["amount"] is None:
+        out["currency"] = None
+    return out
+
+
 # ---------------------------------------------------------------------------
 # SQL output
 # ---------------------------------------------------------------------------
@@ -368,9 +421,17 @@ def main():
 
     review_c, review_d = [], []
 
-    def note_c(company, field, before, after, flags=()):
-        review_c.append({"company": company, "field": field, "notion_value": before,
-                         "new_value": after, "check": "; ".join(flags)})
+    def note_c(company, field, before, after, flags=(), figure=None):
+        line = {"company": company, "field": field, "notion_value": before,
+                "shown_as": after, "lowest": "", "highest": "", "estimate": "",
+                "currency": "", "as_of": "", "check": "; ".join(flags)}
+        if figure:
+            line.update({"lowest": "" if figure["min"] is None else figure["min"],
+                         "highest": "" if figure["max"] is None else figure["max"],
+                         "estimate": "yes" if figure["is_estimate"] else "no",
+                         "currency": figure.get("currency") or "",
+                         "as_of": figure.get("as_of") or ""})
+        review_c.append(line)
 
     # ---- companies -------------------------------------------------------
     companies, by_name = [], {}
@@ -408,25 +469,17 @@ def main():
 
         figures_note = []
         for kind, column in (("valuation", "Valorisation"), ("funding_total", "Funding total"),
-                             ("arr", "ARR Claimed ")):
+                             ("arr", "ARR Claimed "), ("employees", "Taille approximative")):
             raw = e.get(column) or ""
-            parsed = parse_money(raw, kind)
-            row[f"{kind}_amount"] = parsed["amount"]
-            row[f"{kind}_currency"] = parsed["currency"]
-            row[f"{kind}_date"] = parsed["date"]
-            if parsed["note"]:
-                figures_note.append(f"{column.strip()}: {parsed['note']}")
+            f = parse_figure(raw, kind)
+            row[f"{kind}_min"], row[f"{kind}_max"] = f["min"], f["max"]
+            row[f"{kind}_is_estimate"] = f["is_estimate"]
+            if kind != "employees":
+                row[f"{kind}_currency"], row[f"{kind}_as_of"] = f["currency"], f["as_of"]
+            if f["note"]:
+                figures_note.append(f"{column.strip()}: {f['note']}")
             if clean(raw):
-                shown = "-" if parsed["amount"] is None else (
-                    f"{parsed['amount']:,.0f} {parsed['currency'] or '?'}"
-                    + (f" ({parsed['date']})" if parsed["date"] else ""))
-                note_c(name, kind, clean(raw), shown, parsed["flags"])
-
-        employees, emp_note, emp_flags = parse_employees(e.get("Taille approximative"))
-        if emp_note:
-            figures_note.append(f"Taille approximative: {emp_note}")
-        if e.get("Taille approximative"):
-            note_c(name, "employees", e.get("Taille approximative"), employees, emp_flags)
+                note_c(name, kind, clean(raw), shown_as(f, kind), f["flags"], figure=f)
 
         row["figures_note"] = " | ".join(figures_note) or None
         row["figures_source_url"] = none_if_empty(e.get("Source"))
@@ -438,7 +491,6 @@ def main():
         if clean(e.get("Funds")):
             note_c(name, "investors", clean(e.get("Funds")), " | ".join(investors), inv_flags)
 
-        row["employees_approx"] = employees
         row["concurrents"] = none_if_empty(clean(e.get("Concurrents")))
         user_note = none_if_empty(clean(e.get("Note")))
         row["note"] = "\n".join([n for n in [user_note] + notes if n]) or None
@@ -474,9 +526,8 @@ def main():
             review_note = "Promoted in Notion, but the company was not in Entreprises - please review again."
             flags.append("was Promu in Notion without a company - back to À valider")
 
-        valuation = parse_money(a.get("Valorisation annoncée") or "", "valuation")
-        if clean(a.get("Valorisation annoncée")) and (valuation["flags"] or valuation["note"]):
-            flags.extend("valuation: " + f for f in valuation["flags"])
+        valuation = detection_valuation(a.get("Valorisation annoncée"))
+        flags.extend("valuation: " + f for f in valuation["flags"])
         investors, inv_flags = parse_investors(a.get("Investisseurs"))
         flags.extend("investors: " + f for f in inv_flags)
 
@@ -530,7 +581,7 @@ def main():
         name = clean(l["Nom"])
         company_id = by_name.get(normalize_name(name))
         investors, _ = parse_investors(l.get("Investisseurs"))
-        valuation = parse_money(l.get("Valo post-money") or "", "valuation")
+        valuation = detection_valuation(l.get("Valo post-money"))
         status = "Promu" if company_id else "À valider"
         detections.append({
             "id": notion_id(l["url"]), "company_id": company_id, "company_name": name,
