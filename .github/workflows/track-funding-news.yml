@@ -7,7 +7,13 @@ on:
     - cron: "0 6 * * *"
     - cron: "0 16 * * *"
   # Lets you run it on demand from the Actions tab - useful for testing.
+  # Tick "dry run" to read the real feeds and ask Claude, but write nothing.
   workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Dry run (write nothing to Supabase)"
+        type: boolean
+        default: false
 
 # The job only reads the repo; it never pushes back to it.
 permissions:
@@ -60,12 +66,11 @@ jobs:
       - name: Run the tracker
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-          NOTION_API_KEY: ${{ secrets.NOTION_API_KEY }}
-          # Not a secret - this is just the "À valider" database identifier.
-          NOTION_DATA_SOURCE_ID: 9e34d9b4-749c-4af2-aef0-b78225bb37c0
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SECRET_KEY: ${{ secrets.SUPABASE_SECRET_KEY }}
         # pipefail so a crash still fails the job even though output is piped.
         shell: bash
-        run: set -o pipefail && python track_funding_news.py 2>&1 | tee run.log
+        run: set -o pipefail && python track_funding_news.py ${{ inputs.dry_run && '--dry-run' || '' }} 2>&1 | tee run.log
 
       # Puts the run's summary line straight on the Actions run page, so you can
       # see what happened without opening the logs.

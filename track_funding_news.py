@@ -70,9 +70,9 @@ FUNDING_KEYWORDS = (
     "billion", "€", "$", "£",
 )
 
-# Valid Notion select values. The model is told to use these exactly, but its
-# output is still validated against these sets before sending - an unrecognised
-# select value makes the Notion API reject the whole page with a 400.
+# Valid values for currency and round type. The model is told to use these
+# exactly, but its output is still validated against these sets before sending -
+# the database refuses any other value and would reject the whole detection.
 VALID_DEVISES = {"EUR", "USD", "GBP", "Autre"}
 VALID_ROUND_TYPES = {
     "Pre-seed", "Seed", "Series A", "Series B", "Series C", "Series D",
@@ -80,14 +80,21 @@ VALID_ROUND_TYPES = {
     "Grant", "Secondary", "IPO",
 }
 
-ENTREPRISES_DATA_SOURCE_ID = "383b475f-11a2-8007-aea0-000b80d134ea"
-
 ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY")
 CLAUDE_MODEL = "claude-haiku-4-5-20251001"
 
-NOTION_API_KEY = os.environ.get("NOTION_API_KEY")
-NOTION_DATA_SOURCE_ID = os.environ.get("NOTION_DATA_SOURCE_ID")
-NOTION_VERSION = "2025-09-03"
+# Supabase - the database that replaced Notion. The secret key bypasses the
+# database's access rules, so it only ever lives in GitHub Secrets or your
+# local .env - never in the frontend.
+SUPABASE_URL = (os.environ.get("SUPABASE_URL") or "").rstrip("/")
+SUPABASE_SECRET_KEY = os.environ.get("SUPABASE_SECRET_KEY") or ""
+
+# Readable outlet names for the articles shown in the dashboard.
+OUTLETS = {
+    "tech.eu": "Tech.eu", "sifted.eu": "Sifted", "eu-startups.com": "EU-Startups",
+    "maddyness.com": "Maddyness", "a16z.substack.com": "a16z",
+    "scalingeurope.substack.com": "Scaling Europe",
+}
 
 EXTRACTION_SYSTEM_PROMPT = """You are helping a VC analyst triage startup news articles.
 Given an article's title and summary, decide whether it describes a specific startup \
@@ -123,19 +130,24 @@ string - do NOT infer a round type from the size of the amount. Do NOT map a rou
 is not on the list onto the closest one that is: "pre-Series A", "Series A+" and "seed \
 extension" are NOT "Pre-seed"/"Series A"/"Seed" - if the stated round is not exactly one of \
 the listed options, return an empty string.
-- valorisation_annoncee: the company valuation as written in the text, e.g. "$1.35B" or \
-"€2.4 billion". Empty string if no valuation is stated. This is NOT the amount raised.
-- investisseurs: the investors named in the text, comma-separated, e.g. \
-"Lightspeed (lead), Accel". Empty string if no investor is named. Only names actually present \
-in the text.
+- valorisation_montant: the company valuation, as an ABSOLUTE number like montant: \
+"$1.35B" -> 1350000000. Only when the text states ONE specific valuation: if it gives a \
+range, an approximation ("around", "more than", "nearly") or no valuation at all, use null. \
+This is NOT the amount raised.
+- valorisation_devise: the currency OF THE VALUATION. Exactly one of: EUR, USD, GBP, Autre. \
+Empty string if valorisation_montant is null.
+- investisseurs: the investors named in the text, as a list of names only, without roles \
+like "(lead)", e.g. ["Lightspeed", "Accel"]. Empty list if no investor is named. Only names \
+actually present in the text.
 
 Respond with ONLY a single JSON object, no other text, no markdown fences, in this exact shape:
 {"is_funding": true or false, "company": "company name or empty string", \
 "sector": "short sector label or empty string", "summary": "one-line plain-English summary", \
 "montant": number or null, "devise": "EUR|USD|GBP|Autre or empty string", \
 "type_de_tour": "exact option or empty string", \
-"valorisation_annoncee": "text or empty string", \
-"investisseurs": "text or empty string"}"""
+"valorisation_montant": number or null, \
+"valorisation_devise": "EUR|USD|GBP|Autre or empty string", \
+"investisseurs": ["name", ...]}"""
 
 
 # Round names that are real but are NOT any of the VALID_ROUND_TYPES options.
@@ -203,6 +215,9 @@ def classify_article(title, summary):
         raise ValueError(f"No JSON object found in Claude's response: {text!r}")
 
     result = json.loads(match.group(0))
+    # Claude's answer exactly as received - stored with the detection as
+    # evidence of what the AI said, before any correction below or by you.
+    raw = dict(result)
 
     # Sanitise here rather than at write time, so --dry-run shows exactly what
     # would actually be stored.
@@ -211,8 +226,35 @@ def classify_article(title, summary):
     )
     if (result.get("devise") or "").strip() not in VALID_DEVISES:
         result["devise"] = ""
+    if as_number(result.get("valorisation_montant")) is None:
+        result["valorisation_montant"] = None
+    if (result.get("valorisation_devise") or "").strip() not in VALID_DEVISES:
+        result["valorisation_devise"] = ""
+    result["investisseurs"] = clean_investors(result.get("investisseurs"))
 
-    return result
+    return result, raw
+
+
+def as_number(value):
+    """The value if it is a real number (not text, not true/false), else None."""
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return value
+    return None
+
+
+def clean_investors(value):
+    """A tidy list of investor names, whatever shape Claude returned."""
+    if isinstance(value, str):
+        value = value.split(",")
+    if not isinstance(value, list):
+        return []
+    names, seen = [], set()
+    for name in value:
+        name = " ".join(str(name).split())
+        if name and normalise_company_name(name) not in seen:
+            seen.add(normalise_company_name(name))
+            names.append(name)
+    return names
 
 
 def normalise_company_name(name):
@@ -220,165 +262,134 @@ def normalise_company_name(name):
     return " ".join((name or "").split()).lower()
 
 
-def fetch_entreprises_index():
-    """Build {normalised company name: page_id} for the Entreprises database.
+def supabase_request(method, path, **kwargs):
+    """One call to Supabase's database API. Raises with Supabase's own
+    explanation in the message, so a failure is readable in the run log."""
+    headers = {"apikey": SUPABASE_SECRET_KEY, "Content-Type": "application/json"}
+    # Older "service_role" keys are JWTs (they start with "eyJ") and also go in
+    # the Authorization header; newer "sb_secret_..." keys go only in apikey.
+    if SUPABASE_SECRET_KEY.startswith("eyJ"):
+        headers["Authorization"] = f"Bearer {SUPABASE_SECRET_KEY}"
+    headers.update(kwargs.pop("headers", {}))
 
-    Used to populate the 'Entreprise existante' relation. Paginated, since
-    Entreprises is already past 80 rows and Notion caps responses at 100.
+    response = requests.request(method, f"{SUPABASE_URL}/rest/v1/{path}",
+                                headers=headers, timeout=30, **kwargs)
+    if response.status_code >= 400:
+        raise RuntimeError(f"Supabase {method} {path.split('?')[0]} failed "
+                           f"({response.status_code}): {response.text[:300]}")
+    return response.json() if response.content else None
+
+
+def supabase_select(path, page_size=1000):
+    """Read every matching row. Supabase returns at most 1000 rows per call,
+    so this pages through the whole result (same idea as the old Notion paging)."""
+    rows, offset = [], 0
+    joiner = "&" if "?" in path else "?"
+    while True:
+        page = supabase_request("GET", f"{path}{joiner}limit={page_size}&offset={offset}")
+        rows.extend(page)
+        if len(page) < page_size:
+            return rows
+        offset += page_size
+
+
+def fetch_companies_index():
+    """Build {normalised name: company id} from your curated companies.
+
+    Used to link a detection to a company you already follow. Each company's
+    aliases count too - the other spellings you confirmed while approving
+    ("Mistral" for "Mistral AI").
     """
     index = {}
-    payload = {"page_size": 100}
-
-    while True:
-        response = requests.post(
-            f"https://api.notion.com/v1/data_sources/{ENTREPRISES_DATA_SOURCE_ID}/query",
-            headers={
-                "Authorization": f"Bearer {NOTION_API_KEY}",
-                "Notion-Version": NOTION_VERSION,
-                "Content-Type": "application/json",
-            },
-            json=payload,
-            timeout=30,
-        )
-        response.raise_for_status()
-        data = response.json()
-
-        for page in data["results"]:
-            title_parts = page["properties"].get("Name", {}).get("title", [])
-            name = normalise_company_name("".join(t["plain_text"] for t in title_parts))
-            if name:
-                index.setdefault(name, page["id"])
-
-        if not data.get("has_more"):
-            return index
-        payload["start_cursor"] = data["next_cursor"]
+    for company in supabase_select("companies?select=id,name,aliases&order=created_at"):
+        for name in [company["name"]] + (company.get("aliases") or []):
+            key = normalise_company_name(name)
+            if key:
+                index.setdefault(key, company["id"])
+    return index
 
 
-def match_entreprise(company, entreprises_index):
-    """Exact (normalised) name match only - deliberately no fuzzy matching.
+def match_company(company, companies_index):
+    """Exact (normalised) name or alias match only - deliberately no fuzzy matching.
 
     A near-match would silently link a funding round to the wrong company, which
-    is worse than leaving the relation empty for you to set by hand.
+    is worse than leaving the link empty for you to set from the dashboard.
     """
-    return entreprises_index.get(normalise_company_name(company))
+    return companies_index.get(normalise_company_name(company))
 
 
-def create_notion_page(result, source_url, entreprise_page_id=None):
-    title_text = result.get("company") or source_url
-    today = datetime.now(timezone.utc).date().isoformat()
+def outlet_of(url):
+    host = re.sub(r"^https?://(www\.)?", "", url).split("/")[0]
+    return OUTLETS.get(host, host)
 
-    properties = {
-        "Nom": {"title": [{"text": {"content": title_text}}]},
-        "Date détection": {"date": {"start": today}},
-        "Résumé": {"rich_text": [{"text": {"content": result.get("summary", "")}}]},
-        "Secteur détecté": {"rich_text": [{"text": {"content": result.get("sector", "")}}]},
-        "Source": {"rich_text": [{"text": {"content": source_url}}]},
-        "Statut": {"select": {"name": "À valider"}},
-        "Valorisation annoncée": {
-            "rich_text": [{"text": {"content": result.get("valorisation_annoncee", "") or ""}}]
-        },
-        "Investisseurs": {
-            "rich_text": [{"text": {"content": result.get("investisseurs", "") or ""}}]
-        },
+
+def article_source(entry):
+    """The article as stored in detection_sources: link, title, outlet, date."""
+    published_at = entry_published_at(entry)
+    return {
+        "url": entry.link,
+        "title": getattr(entry, "title", None),
+        "outlet": outlet_of(entry.link),
+        "published_at": published_at.isoformat() if published_at else None,
     }
 
-    # Only send optional fields when there is a real, valid value. Sending an
-    # unknown select option makes Notion reject the entire page with a 400.
-    montant = result.get("montant")
-    if isinstance(montant, (int, float)) and not isinstance(montant, bool):
-        properties["Montant"] = {"number": montant}
 
-    devise = (result.get("devise") or "").strip()
-    if devise in VALID_DEVISES:
-        properties["Devise"] = {"select": {"name": devise}}
+def create_detection(result, raw, entry, company_id=None):
+    """Save a new detection and its article in Supabase, in one all-or-nothing
+    step (the record_detection action). It always lands in your review queue
+    as "À valider" - the scraper cannot approve anything.
 
-    round_type = (result.get("type_de_tour") or "").strip()
-    if round_type in VALID_ROUND_TYPES:
-        properties["Type de tour"] = {"select": {"name": round_type}}
-
-    if entreprise_page_id:
-        properties["Entreprise existante"] = {"relation": [{"id": entreprise_page_id}]}
-
-    payload = {
-        "parent": {"type": "data_source_id", "data_source_id": NOTION_DATA_SOURCE_ID},
-        "properties": properties,
+    Returns {"id": ..., "created": True/False}: created is False when the
+    article was already in the database, in which case nothing was added."""
+    published_at = entry_published_at(entry)
+    detection = {
+        "company_id": company_id,
+        "company_name": result.get("company") or None,
+        "round_type": result.get("type_de_tour") or None,
+        "amount": as_number(result.get("montant")),
+        "currency": result.get("devise") or None,
+        "valuation_amount": result.get("valorisation_montant"),
+        "valuation_currency": result.get("valorisation_devise") or None,
+        "investors": result.get("investisseurs") or [],
+        "sector_detected": result.get("sector") or None,
+        "summary": result.get("summary") or None,
+        "announced_on": (published_at or datetime.now(timezone.utc)).date().isoformat(),
+        "ai_extraction": raw,
     }
-
-    response = requests.post(
-        "https://api.notion.com/v1/pages",
-        headers={
-            "Authorization": f"Bearer {NOTION_API_KEY}",
-            "Notion-Version": NOTION_VERSION,
-            "Content-Type": "application/json",
-        },
-        json=payload,
-        timeout=30,
-    )
-    response.raise_for_status()
-    return response.json()
+    return supabase_request("POST", "rpc/record_detection",
+                            json={"p_detection": detection, "p_source": article_source(entry)})
 
 
-def fetch_recent_valider_entries():
-    """Pull 'À valider' rows from the last DEDUP_LOOKBACK_DAYS, for duplicate checking.
-
-    Notion returns at most 100 rows per request, so this pages through the whole
-    result set (same start_cursor pattern as get_companies.fetch_all_pages).
-    Without paging, anything past row 100 was invisible to the duplicate check
-    and duplicates slipped through.
+def fetch_recent_detections():
+    """Detections from the last DEDUP_LOOKBACK_DAYS with their article links,
+    for duplicate checking - pending, approved AND rejected: a story you
+    rejected must not come back into your queue via a second outlet.
 
     Results come back newest-first so that callers which only look at the first
     N entries (see DEDUP_MAX_LLM_CANDIDATES) see the most recent ones.
     """
     cutoff = (datetime.now(timezone.utc) - timedelta(days=DEDUP_LOOKBACK_DAYS)).date().isoformat()
-
-    payload = {
-        "filter": {"property": "Date détection", "date": {"on_or_after": cutoff}},
-        "sorts": [{"property": "Date détection", "direction": "descending"}],
-        "page_size": 100,
-    }
-
-    entries = []
-    while True:
-        response = requests.post(
-            f"https://api.notion.com/v1/data_sources/{NOTION_DATA_SOURCE_ID}/query",
-            headers={
-                "Authorization": f"Bearer {NOTION_API_KEY}",
-                "Notion-Version": NOTION_VERSION,
-                "Content-Type": "application/json",
-            },
-            json=payload,
-            timeout=30,
-        )
-        response.raise_for_status()
-        data = response.json()
-
-        for page in data["results"]:
-            props = page["properties"]
-            name = "".join(t["plain_text"] for t in props.get("Nom", {}).get("title", []))
-            summary = "".join(t["plain_text"] for t in props.get("Résumé", {}).get("rich_text", []))
-            source_text = "".join(t["plain_text"] for t in props.get("Source", {}).get("rich_text", []))
-            entries.append({
-                "page_id": page["id"],
-                "name": name,
-                "summary": summary,
-                "source_text": source_text,
-            })
-
-        if not data.get("has_more"):
-            return entries
-        payload["start_cursor"] = data["next_cursor"]
+    rows = supabase_select(
+        "funding_detections?select=id,company_name,summary,detection_sources(url)"
+        f"&created_at=gte.{cutoff}&order=created_at.desc"
+    )
+    return [{
+        "id": row["id"],
+        "name": row.get("company_name") or "",
+        "summary": row.get("summary") or "",
+        "urls": [source["url"] for source in row.get("detection_sources") or []],
+    } for row in rows]
 
 
 def find_duplicate(title, summary, source_url, recent_entries):
-    """Return the page_id of a matching 'À valider' entry, or None if this looks new."""
+    """Return the id of a matching recent detection, or None if this looks new."""
     if not recent_entries:
         return None
 
-    # Cheap check: this exact URL is already listed as a source on some entry.
+    # Cheap check: this exact URL is already attached to some detection.
     for candidate in recent_entries:
-        existing_urls = [line.strip() for line in candidate["source_text"].splitlines()]
-        if source_url in existing_urls:
-            return candidate["page_id"]
+        if source_url in candidate["urls"]:
+            return candidate["id"]
 
     # Ask Claude whether this is the same underlying story, just reported differently.
     # Only the most recent N go into the prompt - a long candidate list makes the
@@ -425,28 +436,19 @@ outlet)? Reply with ONLY the number of the matching entry (e.g. "3") or \
     if answer.isdigit():
         idx = int(answer) - 1
         if 0 <= idx < len(llm_candidates):
-            return llm_candidates[idx]["page_id"]
+            return llm_candidates[idx]["id"]
 
     return None
 
 
-def append_source_to_existing(page_id, existing_source_text, new_source_url):
-    """Add a source URL to an existing entry's Source text instead of creating a duplicate row."""
-    updated_text = existing_source_text.rstrip("\n")
-    updated_text = f"{updated_text}\n{new_source_url}" if updated_text else new_source_url
-
-    response = requests.patch(
-        f"https://api.notion.com/v1/pages/{page_id}",
-        headers={
-            "Authorization": f"Bearer {NOTION_API_KEY}",
-            "Notion-Version": NOTION_VERSION,
-            "Content-Type": "application/json",
-        },
-        json={"properties": {"Source": {"rich_text": [{"text": {"content": updated_text}}]}}},
-        timeout=30,
+def add_source_to_detection(detection_id, entry):
+    """Attach another outlet's article to an existing detection instead of
+    creating a duplicate. A link that is already stored is silently skipped."""
+    supabase_request(
+        "POST", "detection_sources?on_conflict=url",
+        headers={"Prefer": "resolution=ignore-duplicates,return=minimal"},
+        json={"detection_id": detection_id, **article_source(entry)},
     )
-    response.raise_for_status()
-    return updated_text
 
 
 def load_seen():
@@ -706,6 +708,12 @@ def main():
     if args.lookback_hours is not None:
         LOOKBACK_HOURS = args.lookback_hours
 
+    if not SUPABASE_URL or not SUPABASE_SECRET_KEY:
+        raise SystemExit(
+            "ERROR: SUPABASE_URL and SUPABASE_SECRET_KEY must be set (GitHub Secrets, "
+            "or your local .env file - see .env.example)."
+        )
+
     if not wait_for_network():
         print(
             f"WARNING: no network connectivity after waiting "
@@ -726,7 +734,7 @@ def main():
     prefiltered_count = 0
     error_count = 0
     recent_entries = None  # lazily fetched on first funding article, and kept in sync as we go
-    entreprises_index = None  # lazily fetched on first funding article
+    companies_index = None  # lazily fetched on first funding article
 
     print(f"Found {len(new_articles)} new article(s) in the last {LOOKBACK_HOURS}h:\n")
     for entry in new_articles:
@@ -746,43 +754,44 @@ def main():
 
         succeeded = False
         try:
-            result = classify_article(title, summary)
+            result, raw = classify_article(title, summary)
             print(f"  -> {json.dumps(result, ensure_ascii=False)}")
 
             if result.get("is_funding"):
                 if recent_entries is None:
-                    recent_entries = fetch_recent_valider_entries()
-                if entreprises_index is None:
-                    entreprises_index = fetch_entreprises_index()
+                    recent_entries = fetch_recent_detections()
+                if companies_index is None:
+                    companies_index = fetch_companies_index()
 
-                entreprise_page_id = match_entreprise(result.get("company", ""), entreprises_index)
-                if entreprise_page_id:
-                    print(f"  -> matches existing Entreprises row: {result.get('company')}")
+                company_id = match_company(result.get("company", ""), companies_index)
+                if company_id:
+                    print(f"  -> matches a company in your database: {result.get('company')}")
 
-                dup_page_id = find_duplicate(title, result.get("summary", ""), entry.link, recent_entries)
-                dup_entry = next((e for e in recent_entries if e["page_id"] == dup_page_id), None)
+                dup_id = find_duplicate(title, result.get("summary", ""), entry.link, recent_entries)
+                dup_entry = next((e for e in recent_entries if e["id"] == dup_id), None)
 
                 if dup_entry:
                     if args.dry_run:
-                        print(f"  -> (dry run) duplicate of '{dup_entry['name']}' - would append source\n")
+                        print(f"  -> (dry run) duplicate of '{dup_entry['name']}' - would add this article to it\n")
                     else:
-                        dup_entry["source_text"] = append_source_to_existing(
-                            dup_entry["page_id"], dup_entry["source_text"], entry.link
-                        )
-                        print(f"  -> duplicate of '{dup_entry['name']}' - appended source\n")
+                        add_source_to_detection(dup_entry["id"], entry)
+                        dup_entry["urls"].append(entry.link)
+                        print(f"  -> duplicate of '{dup_entry['name']}' - article added to it\n")
                     duplicate_count += 1
                 else:
                     if args.dry_run:
-                        print("  -> (dry run) would create a new Notion page with:")
+                        print("  -> (dry run) would add to the review queue:")
+                        investors = ", ".join(result.get("investisseurs") or [])
                         for label, value in (
-                            ("Nom", result.get("company") or entry.link),
-                            ("Montant", result.get("montant")),
-                            ("Devise", result.get("devise")),
-                            ("Type de tour", result.get("type_de_tour")),
-                            ("Valorisation annoncée", result.get("valorisation_annoncee")),
-                            ("Investisseurs", result.get("investisseurs")),
-                            ("Secteur détecté", result.get("sector")),
-                            ("Entreprise existante", result.get("company") if entreprise_page_id else None),
+                            ("Company", result.get("company")),
+                            ("Amount", result.get("montant")),
+                            ("Currency", result.get("devise")),
+                            ("Round type", result.get("type_de_tour")),
+                            ("Valuation", result.get("valorisation_montant")),
+                            ("Valuation currency", result.get("valorisation_devise")),
+                            ("Investors", investors),
+                            ("Sector", result.get("sector")),
+                            ("Linked company", result.get("company") if company_id else None),
                         ):
                             shown = value if value not in (None, "") else "(empty)"
                             print(f"       {label}: {shown}")
@@ -792,30 +801,32 @@ def main():
                         # a duplicate. Without this the preview understates
                         # deduplication and looks like it creates two rows.
                         recent_entries.insert(0, {
-                            "page_id": f"dry-run-{len(recent_entries)}",
+                            "id": f"dry-run-{len(recent_entries)}",
                             "name": result.get("company", "") or entry.link,
                             "summary": result.get("summary", ""),
-                            "source_text": entry.link,
+                            "urls": [entry.link],
                         })
                     else:
-                        created = create_notion_page(
-                            result,
-                            source_url=entry.link,
-                            entreprise_page_id=entreprise_page_id,
-                        )
+                        saved = create_detection(result, raw, entry, company_id=company_id)
                         # Insert at the front, not the back: recent_entries is
                         # ordered newest-first and only the first
                         # DEDUP_MAX_LLM_CANDIDATES reach the model. A story just
                         # created in this same run is among the likeliest
                         # duplicates, so it must not fall outside that window.
-                        recent_entries.insert(0, {
-                            "page_id": created["id"],
-                            "name": result.get("company", "") or entry.link,
-                            "summary": result.get("summary", ""),
-                            "source_text": entry.link,
-                        })
-                        print("  -> created Notion page\n")
-                    written_count += 1
+                        if saved["created"]:
+                            recent_entries.insert(0, {
+                                "id": saved["id"],
+                                "name": result.get("company", "") or entry.link,
+                                "summary": result.get("summary", ""),
+                                "urls": [entry.link],
+                            })
+                            print("  -> added to the review queue in Supabase\n")
+                            written_count += 1
+                        else:
+                            print("  -> article already in the database - nothing added\n")
+                            duplicate_count += 1
+                    if args.dry_run:
+                        written_count += 1
             else:
                 skipped_count += 1
                 print()
@@ -839,7 +850,7 @@ def main():
     print(
         f"Summary: {scanned_count} articles scanned across {len(FEEDS)} feeds, "
         f"{len(new_articles)} new, {prefiltered_count} dropped by keyword pre-filter "
-        f"(no API call), {written_count} written to Notion, "
+        f"(no API call), {written_count} added to the review queue, "
         f"{duplicate_count} merged into existing entries as duplicates, "
         f"{skipped_count} skipped as non-funding by Claude, {error_count} errors."
     )

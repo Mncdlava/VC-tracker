@@ -29,6 +29,7 @@ drop table if exists public.detection_sources, public.funding_detections, public
 
 drop function if exists public.approve_detection(uuid, uuid, jsonb, text[], text[], text);
 drop function if exists public.reject_detection(uuid, text);
+drop function if exists public.record_detection(jsonb, jsonb);
 drop function if exists public.approval_suggestions(uuid, uuid);
 drop function if exists public.protect_ai_extraction();
 drop function if exists public.set_updated_at();
