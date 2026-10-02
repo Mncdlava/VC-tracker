@@ -37,6 +37,10 @@ run.log
 # Confidential pipeline data, and regenerable via get_companies.py.
 companies.json
 
+# Notion -> Supabase migration: exported Notion data, review files and the
+# generated import SQL. Same confidential business data, and regenerable.
+migration/data/
+
 
 # ---------------------------------------------------------------
 # PYTHON
