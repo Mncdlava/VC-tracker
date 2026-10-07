@@ -91,14 +91,14 @@ ROUND_WORDS = ("series", "seed", "pipe", "spac", "round", "extension")
 
 
 def detect_currency(text):
-    low = text.lower()
-    if "$" in text or "usd" in low:
-        return "USD"
-    if "€" in text or "eur" in low:
-        return "EUR"
-    if "£" in text or "gbp" in low:
-        return "GBP"
-    return None
+    """The currency mentioned FIRST, to match the first number, which is the
+    one kept: "€892.4M ($1B)" is EUR, not USD."""
+    found = []
+    for currency, pattern in (("USD", r"\$|\busd\b"), ("EUR", r"€|\beur(os?)?\b"), ("GBP", r"£|\bgbp\b")):
+        m = re.search(pattern, text, re.IGNORECASE)   # \b: "Europe" is not EUR
+        if m:
+            found.append((m.start(), currency))
+    return min(found)[1] if found else None
 
 
 def detect_date(text):
