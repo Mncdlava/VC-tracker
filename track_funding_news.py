@@ -793,6 +793,7 @@ def main():
                             ("Valuation currency", result.get("valorisation_devise")),
                             ("Investors", investors),
                             ("Sector", result.get("sector")),
+                            ("Summary", result.get("summary")),
                             ("Linked company", result.get("company") if company_id else None),
                         ):
                             shown = value if value not in (None, "") else "(empty)"
