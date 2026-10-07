@@ -20,7 +20,7 @@ permissions:
   contents: read
 
 # If a run is somehow still going when the next one fires, let the first finish
-# rather than running two copies against the same Notion database at once.
+# rather than running two copies against the same Supabase database at once.
 concurrency:
   group: track-funding-news
   cancel-in-progress: false
@@ -47,7 +47,7 @@ jobs:
       # empty every time and every article would be re-sent to Claude. The cache
       # carries that file between runs. `key` is unique per run so each run saves
       # a fresh copy; `restore-keys` finds the most recent previous one.
-      # If the cache is ever missed, nothing breaks - the Notion duplicate check
+      # If the cache is ever missed, nothing breaks - the Supabase duplicate check
       # still prevents duplicate rows, the run just costs a few extra API calls.
       # feed_health.json MUST be cached alongside seen_articles.json. It records
       # when each feed last published; without it the record resets every run and
