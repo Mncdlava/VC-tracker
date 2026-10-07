@@ -86,7 +86,9 @@ CLAUDE_MODEL = "claude-haiku-4-5-20251001"
 # Supabase - the database that replaced Notion. The secret key bypasses the
 # database's access rules, so it only ever lives in GitHub Secrets or your
 # local .env - never in the frontend.
-SUPABASE_URL = (os.environ.get("SUPABASE_URL") or "").rstrip("/")
+# Tolerate the API address being pasted with its "/rest/v1" suffix: the
+# requests below add it themselves, and doubling it gives a confusing 404.
+SUPABASE_URL = re.sub(r"(/rest/v1)?/*$", "", (os.environ.get("SUPABASE_URL") or "").strip())
 SUPABASE_SECRET_KEY = os.environ.get("SUPABASE_SECRET_KEY") or ""
 
 # Readable outlet names for the articles shown in the dashboard.
