@@ -42,6 +42,17 @@ as $$
   select nullif(lower(regexp_replace(btrim(coalesce(p_name, '')), '\s+', ' ', 'g')), '')
 $$;
 
+-- Only the letters and digits of a name, so "Black Forest Labs" and
+-- "BlackForestLabs" can be recognised as the same company. Same rule as the
+-- scraper's compact_company_name().
+create or replace function public.compact_name(p_name text)
+returns text
+language sql
+immutable
+as $$
+  select nullif(regexp_replace(lower(coalesce(p_name, '')), '[^[:alnum:]]', '', 'g'), '')
+$$;
+
 -- True only for YOU: a logged-in user whose account has been marked as
 -- admin (see README, step "Make yourself the admin"). Other people who might
 -- somehow log in get no special rights.
@@ -225,6 +236,7 @@ create table public.funding_detections (
   valuation_currency text check (valuation_currency in ('EUR', 'USD', 'GBP', 'Autre')),
   investors          text[] not null default '{}',
   sector_detected    text,
+  country_detected   text,          -- where the article says the company is based ("France")
   summary            text,
   announced_on       date,          -- when the round was announced
 
@@ -692,12 +704,12 @@ begin
   insert into public.funding_detections (
     company_id, company_name, round_type, amount, currency,
     valuation_amount, valuation_currency, investors, sector_detected,
-    summary, announced_on, ai_extraction
+    country_detected, summary, announced_on, ai_extraction
   )
   select
     r.company_id, r.company_name, r.round_type, r.amount, r.currency,
     r.valuation_amount, r.valuation_currency, coalesce(r.investors, '{}'), r.sector_detected,
-    r.summary, r.announced_on, r.ai_extraction
+    nullif(btrim(r.country_detected), ''), r.summary, r.announced_on, r.ai_extraction
   from jsonb_populate_record(null::public.funding_detections, p_detection) as r
   returning id into v_id;
 
@@ -718,8 +730,8 @@ grant execute on function public.record_detection(jsonb, jsonb) to service_role;
 -- 6. WHO CAN SEE AND DO WHAT
 --
 --   Visitors of the public site ("anon")  : read curated data only -
---       companies without the private columns, APPROVED rounds, and the
---       articles behind approved rounds.
+--       companies without the private columns, detected rounds (approved or
+--       still waiting, never rejected ones), and the articles behind them.
 --   You, logged in as admin               : see and edit everything,
 --                                           approve and reject.
 --   The scraper (secret "service_role" key, stored in GitHub Secrets):
@@ -763,7 +775,7 @@ grant select (
 grant select (
   id, company_id, company_name, round_type, amount, currency,
   valuation_amount, valuation_currency, investors, sector_detected,
-  summary, announced_on, status
+  summary, announced_on, status, country_detected, created_at
 ) on public.funding_detections to anon;
 
 grant select (
@@ -773,12 +785,12 @@ grant select (
 -- ...and only the curated rows.
 create policy "public can read companies" on public.companies
   for select to anon using (true);
-create policy "public can read approved rounds" on public.funding_detections
-  for select to anon using (status = 'Promu');
-create policy "public can read articles of approved rounds" on public.detection_sources
+create policy "public can read detected rounds" on public.funding_detections
+  for select to anon using (status in ('Promu', 'À valider'));
+create policy "public can read articles of detected rounds" on public.detection_sources
   for select to anon using (
     exists (select 1 from public.funding_detections fd
-            where fd.id = detection_id and fd.status = 'Promu'));
+            where fd.id = detection_id and fd.status in ('Promu', 'À valider')));
 
 -- The review actions: only for logged-in users (and they check is_admin).
 revoke execute on function public.approval_suggestions(uuid, uuid) from public, anon;
@@ -820,16 +832,34 @@ from public.funding_detections fd
 join public.companies c on c.id = fd.company_id
 where fd.status = 'Promu';
 
--- The articles behind approved rounds.
+-- Every detected round that was not rejected, for the public "latest rounds"
+-- list. "verified" = approved by you. Detections without a usable company
+-- name are left out.
+create view public.public_detections with (security_invoker = true) as
+select
+  fd.id, fd.company_id,
+  coalesce(c.name, btrim(fd.company_name)) as company,
+  coalesce(nullif(btrim(c.hq_country), ''), fd.country_detected) as country,
+  fd.round_type, fd.amount, fd.currency, fd.valuation_amount, fd.valuation_currency,
+  fd.investors, fd.sector_detected, fd.summary, fd.announced_on,
+  fd.created_at as detected_at,
+  fd.status = 'Promu' as verified
+from public.funding_detections fd
+left join public.companies c on c.id = fd.company_id
+where fd.status in ('Promu', 'À valider')
+  and coalesce(c.name, btrim(fd.company_name), '') <> ''
+  and coalesce(c.name, fd.company_name) !~* '^\s*(https?:|empty string\s*$|unnamed\s*$)';
+
+-- The articles behind those rounds.
 create view public.public_sources with (security_invoker = true) as
 select s.id, s.detection_id, s.url, s.title, s.outlet, s.published_at
 from public.detection_sources s
 join public.funding_detections fd on fd.id = s.detection_id
-where fd.status = 'Promu';
+where fd.status in ('Promu', 'À valider');
 
-revoke all on public.public_companies, public.funding_rounds, public.public_sources
+revoke all on public.public_companies, public.funding_rounds, public.public_detections, public.public_sources
   from anon, authenticated;
-grant select on public.public_companies, public.funding_rounds, public.public_sources
+grant select on public.public_companies, public.funding_rounds, public.public_detections, public.public_sources
   to anon, authenticated;
 
 commit;

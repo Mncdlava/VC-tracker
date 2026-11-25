@@ -141,6 +141,10 @@ Empty string if valorisation_montant is null.
 - investisseurs: the investors named in the text, as a list of names only, without roles \
 like "(lead)", e.g. ["Lightspeed", "Accel"]. Empty list if no investor is named. Only names \
 actually present in the text.
+- pays: the country the COMPANY is based in, in English, e.g. "France", "Germany", "United \
+Kingdom", "United States". Only when the text states it ("Munich-based" -> "Germany", "Swedish \
+startup" -> "Sweden", "London's Perry AI" -> "United Kingdom"). A country where it expands, \
+sells or finds investors does not count. Empty string if the text does not say.
 
 Respond with ONLY a single JSON object, no other text, no markdown fences, in this exact shape:
 {"is_funding": true or false, "company": "company name or empty string", \
@@ -149,7 +153,7 @@ Respond with ONLY a single JSON object, no other text, no markdown fences, in th
 "type_de_tour": "exact option or empty string", \
 "valorisation_montant": number or null, \
 "valorisation_devise": "EUR|USD|GBP|Autre or empty string", \
-"investisseurs": ["name", ...]}"""
+"investisseurs": ["name", ...], "pays": "country or empty string"}"""
 
 
 # Round names that are real but are NOT any of the VALID_ROUND_TYPES options.
@@ -233,6 +237,8 @@ def classify_article(title, summary):
     if (result.get("valorisation_devise") or "").strip() not in VALID_DEVISES:
         result["valorisation_devise"] = ""
     result["investisseurs"] = clean_investors(result.get("investisseurs"))
+    pays = result.get("pays")
+    result["pays"] = pays.strip() if isinstance(pays, str) else ""
 
     return result, raw
 
@@ -262,6 +268,13 @@ def clean_investors(value):
 def normalise_company_name(name):
     """Lowercase + collapse whitespace, so 'Helsing ' matches 'helsing'."""
     return " ".join((name or "").split()).lower()
+
+
+def compact_company_name(name):
+    """Only the letters and digits, lowercase: 'Black Forest Labs',
+    'BlackForestLabs' and 'black-forest labs' all become 'blackforestlabs'.
+    Same rule as the database's compact_name() and the dashboard's compactName()."""
+    return "".join(c for c in (name or "").lower() if c.isalnum())
 
 
 def supabase_request(method, path, **kwargs):
@@ -296,28 +309,38 @@ def supabase_select(path, page_size=1000):
 
 
 def fetch_companies_index():
-    """Build {normalised name: company id} from your curated companies.
+    """Two lookups from your curated companies to their ids: "exact"
+    (normalised names) and "compact" (names without spaces or punctuation).
 
     Used to link a detection to a company you already follow. Each company's
     aliases count too - the other spellings you confirmed while approving
     ("Mistral" for "Mistral AI").
     """
-    index = {}
+    exact, compact = {}, {}
     for company in supabase_select("companies?select=id,name,aliases&order=created_at"):
         for name in [company["name"]] + (company.get("aliases") or []):
             key = normalise_company_name(name)
             if key:
-                index.setdefault(key, company["id"])
-    return index
+                exact.setdefault(key, company["id"])
+            key = compact_company_name(name)
+            if key:
+                compact.setdefault(key, set()).add(company["id"])
+    return {"exact": exact, "compact": compact}
 
 
 def match_company(company, companies_index):
-    """Exact (normalised) name or alias match only - deliberately no fuzzy matching.
+    """The same name or alias, ignoring capitals, spaces and punctuation -
+    deliberately no fuzzy matching beyond that.
 
     A near-match would silently link a funding round to the wrong company, which
-    is worse than leaving the link empty for you to set from the dashboard.
+    is worse than leaving the link empty for you to set from the dashboard. For
+    the same reason, a compact name shared by several companies links to none.
     """
-    return companies_index.get(normalise_company_name(company))
+    exact = companies_index["exact"].get(normalise_company_name(company))
+    if exact:
+        return exact
+    ids = companies_index["compact"].get(compact_company_name(company)) or set()
+    return next(iter(ids)) if len(ids) == 1 else None
 
 
 def outlet_of(url):
@@ -355,6 +378,8 @@ def create_detection(result, raw, entry, company_id=None):
         "investors": result.get("investisseurs") or [],
         "sector_detected": result.get("sector") or None,
         "summary": result.get("summary") or None,
+        # Ignored by the database until supabase/changes/002 has been run.
+        "country_detected": result.get("pays") or None,
         "announced_on": (published_at or datetime.now(timezone.utc)).date().isoformat(),
         "ai_extraction": raw,
     }
@@ -793,6 +818,7 @@ def main():
                             ("Valuation currency", result.get("valorisation_devise")),
                             ("Investors", investors),
                             ("Sector", result.get("sector")),
+                            ("Country", result.get("pays")),
                             ("Summary", result.get("summary")),
                             ("Linked company", result.get("company") if company_id else None),
                         ):

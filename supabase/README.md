@@ -64,9 +64,9 @@ true (always the 1st of the month, shown as "Jan 2026").
 ## Who can see what
 
 - **Public visitors:** companies without the private columns (`note`,
-  `a_creuser`, `etat`, `date_derniere_verif`), approved rounds and their articles.
-  Easiest to read through the views `public_companies`, `funding_rounds`,
-  `public_sources`.
+  `a_creuser`, `etat`, `date_derniere_verif`), detected rounds (approved or still waiting,
+  never rejected ones) and their articles. Easiest to read through the views
+  `public_companies`, `funding_rounds`, `public_detections`, `public_sources`.
 - **You (admin, logged in):** everything; you can edit, approve and reject.
 - **The scraper (secret key):** everything.
 - **Anyone else who logs in:** nothing.
