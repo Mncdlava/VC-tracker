@@ -1,42 +1,37 @@
 import { useQueryClient } from '@tanstack/react-query';
 import { useLang } from '../../lib/i18n.tsx';
-import { dateL, money } from '../../lib/format.ts';
 import type { DetectionWithSources } from '../../lib/types.ts';
-import { Pill } from '../../components/bits.tsx';
+import { Flag } from '../../components/bits.tsx';
+import { countryCode, countryFromText } from '../../lib/geo.ts';
 
-/** Name + "NEW COMPANY" badge, or "→ Linked to {company}". */
+/**
+ * Where the detection's company is from: your own data when it is linked,
+ * otherwise what the scraper noted, otherwise what the article text states.
+ */
+export function detectionCountry(d: DetectionWithSources): { code: string | null; fromArticle: boolean } {
+  const own = countryCode(d.companies?.hq_country);
+  if (own) return { code: own, fromArticle: false };
+  const noted = countryCode(d.country_detected);
+  return { code: noted ?? countryFromText(d.company_name, d.summary, (d.detection_sources ?? []).map((s) => s.title)), fromArticle: true };
+}
+
+export function DetectionFlag({ d }: { d: DetectionWithSources }) {
+  const { L } = useLang();
+  const { code, fromArticle } = detectionCountry(d);
+  return <Flag code={code} hint={fromArticle ? L.toArticle : undefined} />;
+}
+
+/** Flag + name + "NEW COMPANY" badge, or "→ Linked to {company}". */
 export function DetectionTitle({ d }: { d: DetectionWithSources }) {
   const { L } = useLang();
   return (
     <>
+      <DetectionFlag d={d} />
       <span className="d-name">{d.company_name || '—'}</span>
       {d.company_id
         ? <span className="linked">→ {L.linkedTo} {d.companies?.name ?? ''}</span>
         : <span className="badge-new">{L.newCompany}</span>}
     </>
-  );
-}
-
-/** Round pill · amount · valuation · announcement date. */
-export function DetectionFigures({ d, big }: { d: DetectionWithSources; big?: boolean }) {
-  const { L, lang } = useLang();
-  return (
-    <div className="row">
-      <Pill value={d.round_type} />
-      <span className="d-amount" style={big ? { fontSize: 20 } : undefined}>{money(d.amount, d.currency, lang) || L.nd}</span>
-      {d.valuation_amount != null && <span className="d-val">{L.valuationAt} {money(d.valuation_amount, d.valuation_currency, lang)}</span>}
-      <span className="d-date">{dateL(d.announced_on, lang)}</span>
-    </div>
-  );
-}
-
-export function DetectionMeta({ d }: { d: DetectionWithSources }) {
-  const { L } = useLang();
-  return (
-    <div className="d-meta">
-      <span>{L.investors}: <b>{d.investors.join(', ') || '—'}</b></span>
-      <span>{L.sector}: <b>{d.sector_detected || '—'}</b></span>
-    </div>
   );
 }
 

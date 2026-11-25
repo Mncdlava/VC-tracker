@@ -11,13 +11,22 @@ import { fetchWaitingCount } from '../lib/api.ts';
  * scrolling up more than 4px or near the top (< 80px). Changing page shows it.
  */
 export function Header() {
-  const { L, lang, toggleLang } = useLang();
-  const { session, isAdmin, signOut } = useAuth();
+  const { L } = useLang();
+  const { isAdmin } = useAuth();
   const { pathname } = useLocation();
   const navigate = useNavigate();
-  const inAdmin = pathname.startsWith('/admin');
   const [hidden, setHidden] = useState(false);
   const lastY = useRef(0);
+  const ref = useRef<HTMLElement>(null);
+
+  // Pages start below the header; on a phone the menu wraps onto two lines.
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    const ro = new ResizeObserver(() => document.documentElement.style.setProperty('--header-h', el.offsetHeight + 'px'));
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
 
   useEffect(() => {
     const onScroll = () => {
@@ -35,24 +44,20 @@ export function Header() {
     setHidden(false);
   }, [pathname]);
 
-  const waiting = useQuery({ queryKey: ['waitingCount'], queryFn: fetchWaitingCount, enabled: inAdmin && isAdmin });
+  const waiting = useQuery({ queryKey: ['waitingCount'], queryFn: fetchWaitingCount, enabled: isAdmin });
 
-  const nav: { to: string; label: string; badge?: number; end?: boolean }[] = !inAdmin
-    ? [{ to: '/', label: L.home, end: true }, { to: '/companies', label: L.companies }, { to: '/rounds', label: L.latest }]
-    : isAdmin
-      ? [
-          { to: '/admin/queue', label: L.queue, badge: waiting.data },
-          { to: '/admin/rejected', label: L.rejected },
-          { to: '/admin/companies', label: L.adminCompanies },
-        ]
-      : [];
+  // The same menu for everyone; signing in adds the review pages.
+  const nav: { to: string; label: string; badge?: number; end?: boolean }[] = [
+    { to: '/', label: L.home, end: true }, { to: '/companies', label: L.companies }, { to: '/rounds', label: L.latest },
+    ...(isAdmin ? [{ to: '/admin/queue', label: L.queue, badge: waiting.data }, { to: '/admin/rejected', label: L.rejected }] : []),
+  ];
 
   // The approve flow belongs to the "Review queue" tab.
   const isActive = (to: string, active: boolean) => active || (to === '/admin/queue' && pathname.startsWith('/admin/approve'));
 
   return (
-    <header className={'header' + (hidden ? ' hidden' : '')}>
-      <button className="logo" onClick={() => navigate(inAdmin ? '/admin/queue' : '/')} aria-label="NumDeal">
+    <header ref={ref} className={'header' + (hidden ? ' hidden' : '')}>
+      <button className="logo" onClick={() => navigate('/')} aria-label="NumDeal">
         <Logo />
         <span>NumDeal</span>
       </button>
@@ -65,15 +70,6 @@ export function Header() {
         ))}
       </nav>
       <div className="header-right">
-        {inAdmin && session && (
-          <div className="row-c" style={{ gap: 8 }}>
-            <span className="header-email">{session.user.email}</span>
-            <button className="btn-small" onClick={() => signOut()}>{L.logout}</button>
-          </div>
-        )}
-        <button className="btn-small lang" onClick={toggleLang} aria-label="Switch language">
-          {lang === 'en' ? 'FR' : 'EN'}
-        </button>
       </div>
     </header>
   );

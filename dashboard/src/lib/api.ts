@@ -1,7 +1,7 @@
 // Every call this app makes to Supabase lives in this file.
 //
-// Public pages read ONLY the three public views (public_companies,
-// funding_rounds, public_sources). Admin pages read the tables, which the
+// Public pages read ONLY the four public views (public_companies,
+// funding_rounds, public_detections, public_sources). Admin pages read the tables, which the
 // database lets through only for the admin account.
 //
 // Approving, rejecting and the approval suggestions are NOT computed here:
@@ -9,7 +9,7 @@
 // supabase.rpc(). This file only passes the admin's choices along.
 import { supabase } from './supabase.ts';
 import type {
-  ApplyField, Company, Detection, DetectionWithSources, FundingRound, PublicCompany, Source, Suggestion,
+  ApplyField, Company, Detection, DetectionWithSources, FundingRound, PublicCompany, PublicDetection, Source, Suggestion,
 } from './types.ts';
 import { STATUSES } from './types.ts';
 
@@ -52,7 +52,25 @@ export async function fetchCompanyRounds(companyId: string): Promise<FundingRoun
     .order('announced_on', { ascending: false, nullsFirst: false }));
 }
 
-/** Articles of the given approved rounds, grouped by round id. */
+export interface RoundFilters {
+  search: string;
+  check: 'all' | 'verified' | 'unverified';
+  round: string; // 'all' or a round type
+}
+
+/** One page of the public "latest rounds" list, newest detection first, with the total matching the filters. */
+export async function fetchPublicDetections(filters: RoundFilters, from: number, to: number) {
+  let q = supabase.from('public_detections').select('*', { count: 'exact' });
+  const term = filters.search.trim().replace(/[%_,()]/g, ' ').trim();
+  if (term) q = q.ilike('company', `%${term}%`);
+  if (filters.check !== 'all') q = q.eq('verified', filters.check === 'verified');
+  if (filters.round !== 'all') q = q.eq('round_type', filters.round);
+  const { data, count, error } = await q.order('detected_at', { ascending: false }).order('id').range(from, to);
+  if (error) throw new Error(error.message);
+  return { rows: (data ?? []) as PublicDetection[], total: count ?? 0 };
+}
+
+/** Articles of the given rounds, grouped by round id. */
 export async function fetchPublicSources(detectionIds: string[]): Promise<Record<string, Source[]>> {
   const out: Record<string, Source[]> = {};
   const ids = [...new Set(detectionIds)];
@@ -68,7 +86,7 @@ export async function fetchPublicSources(detectionIds: string[]): Promise<Record
 // Admin: review queue and rejected list
 // ---------------------------------------------------------------------------
 
-const DETECTION_WITH_SOURCES = '*, detection_sources(*), companies(id, name)';
+const DETECTION_WITH_SOURCES = '*, detection_sources(*), companies(id, name, hq_country)';
 
 const sortSources = (rows: DetectionWithSources[]) => {
   rows.forEach((d) => d.detection_sources?.sort(bySourceDate));
@@ -117,7 +135,7 @@ export async function fetchDetection(id: string): Promise<DetectionWithSources |
 
 /** Fields the admin may correct before approving. Never status or ai_extraction. */
 export type DetectionPatch = Pick<Detection,
-  'company_name' | 'round_type' | 'amount' | 'currency' | 'valuation_amount' | 'valuation_currency' | 'investors' | 'sector_detected' | 'summary' | 'announced_on'>;
+  'company_name' | 'round_type' | 'amount' | 'currency' | 'valuation_amount' | 'valuation_currency' | 'investors' | 'sector_detected' | 'country_detected' | 'summary' | 'announced_on'>;
 
 export async function updateDetection(id: string, patch: DetectionPatch): Promise<void> {
   check(await supabase.from('funding_detections').update(patch).eq('id', id).select('id').single());

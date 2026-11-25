@@ -1,6 +1,7 @@
 // Small shared pieces used across pages.
 import type { ReactNode } from 'react';
 import { stageColor } from '../lib/format.ts';
+import { countryName, flagOf } from '../lib/geo.ts';
 import type { Source } from '../lib/types.ts';
 import { useLang } from '../lib/i18n.tsx';
 
@@ -22,6 +23,14 @@ export function Pill({ value, big }: { value: string | null | undefined; big?: b
       {value || '—'}
     </span>
   );
+}
+
+/** Country flag. `slot` keeps its width when the country is unknown, so names stay aligned. */
+export function Flag({ code, slot, hint }: { code: string | null; slot?: boolean; hint?: string }) {
+  const { L, lang } = useLang();
+  if (!code) return slot ? <span className="flag slot none" title={L.countryUnknown}>?</span> : null;
+  const label = countryName(code, lang) + (hint ? ` (${hint})` : '');
+  return <span className={'flag' + (slot ? ' slot' : '')} role="img" aria-label={label} title={label}>{flagOf(code)}</span>;
 }
 
 /** The articles behind a round, one per line: "Outlet — Title ↗", opening in a new tab. */

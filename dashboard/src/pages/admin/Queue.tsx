@@ -7,7 +7,8 @@ import { ROUNDS, type DetectionWithSources } from '../../lib/types.ts';
 import { fetchQueuePage, fetchWaitingCount, rejectDetection, type QueueFilters } from '../../lib/api.ts';
 import { ErrorBox, Skeletons, Sources } from '../../components/bits.tsx';
 import { useToast } from '../../components/Toast.tsx';
-import { DetectionFigures, DetectionMeta, DetectionTitle, useRefreshAfterReview } from './DetectionBits.tsx';
+import { DetectionFigures, DetectionMeta } from '../../components/RoundBits.tsx';
+import { DetectionTitle, useRefreshAfterReview } from './DetectionBits.tsx';
 
 const PAGE = 25;
 
@@ -40,7 +41,7 @@ export default function Queue() {
 
   return (
     <main className="page">
-      <div className="wrap w-1180">
+      <div className="wrap w-queue">
         <div className="row" style={{ gap: 16 }}>
           <h1 className="page-title">{L.queueTitle}</h1>
           <span className="mono accent" style={{ font: '600 14px var(--mono)' }}>{waiting.data ?? '…'} {L.waiting}</span>
@@ -61,7 +62,7 @@ export default function Queue() {
 
         <ErrorBox error={queue.error || waiting.error} />
         {queue.isLoading && <Skeletons n={3} height={180} />}
-        <div className="stack" style={{ gap: 12 }}>
+        <div className="stack" style={{ gap: 20 }}>
           {rows.map((d) => <QueueCard key={d.id} d={d} />)}
         </div>
         {queue.data && rows.length === 0 && <div className="empty-box">{L.noneWaiting}</div>}

@@ -84,6 +84,8 @@ export interface Detection {
   valuation_currency: string | null;
   investors: string[];
   sector_detected: string | null;
+  /** Missing until supabase/changes/002 has been run. */
+  country_detected?: string | null;
   summary: string | null;
   announced_on: string | null;
   status: Status;
@@ -98,7 +100,7 @@ export interface Detection {
 /** A detection as loaded by the admin pages: with its articles and linked company name. */
 export interface DetectionWithSources extends Detection {
   detection_sources: Source[];
-  companies: { id: string; name: string } | null;
+  companies: { id: string; name: string; hq_country: string | null } | null;
 }
 
 /** Row of the public view funding_rounds (approved detections only). */
@@ -115,6 +117,26 @@ export interface FundingRound {
   sector_detected: string | null;
   summary: string | null;
   announced_on: string | null;
+}
+
+/** Row of the public view public_detections: every detected round that was not rejected. */
+export interface PublicDetection {
+  id: string;
+  company_id: string | null;
+  company: string;
+  country: string | null;
+  round_type: string | null;
+  amount: number | null;
+  currency: string | null;
+  valuation_amount: number | null;
+  valuation_currency: string | null;
+  investors: string[];
+  sector_detected: string | null;
+  summary: string | null;
+  announced_on: string | null;
+  detected_at: string;
+  /** Approved by the admin. */
+  verified: boolean;
 }
 
 /** One row returned by rpc('approval_suggestions'). */

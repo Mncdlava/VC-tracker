@@ -2,6 +2,7 @@ import { useInfiniteQuery } from '@tanstack/react-query';
 import { useLang } from '../../lib/i18n.tsx';
 import { dateL, money } from '../../lib/format.ts';
 import { fetchRejectedPage } from '../../lib/api.ts';
+import { DetectionFlag } from './DetectionBits.tsx';
 import { ErrorBox, Pill, Skeletons, Sources } from '../../components/bits.tsx';
 
 const PAGE = 50;
@@ -33,6 +34,7 @@ export default function Rejected() {
             {rows.map((d) => (
               <div key={d.id} style={{ background: 'var(--bg)', padding: '18px 22px', display: 'flex', flexDirection: 'column', gap: 8 }}>
                 <div className="row">
+                  <DetectionFlag d={d} />
                   <span style={{ font: '600 17px var(--sans)' }}>{d.company_name || '—'}</span>
                   <Pill value={d.round_type} />
                   <span className="mono" style={{ font: '600 14px var(--mono)', color: 'var(--text-2)' }}>{money(d.amount, d.currency, lang) || L.nd}</span>

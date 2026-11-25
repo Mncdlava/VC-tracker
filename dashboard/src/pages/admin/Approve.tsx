@@ -8,12 +8,16 @@ import {
   type ApplyField, type Company, type DetectionWithSources, type Suggestion,
 } from '../../lib/types.ts';
 import { approveDetection, fetchCompanies, fetchDetection, fetchSuggestions, updateDetection, type DetectionPatch } from '../../lib/api.ts';
-import { Check, ErrorBox, Field, Skeletons, Sources } from '../../components/bits.tsx';
+import { Check, ErrorBox, Field, Flag, Skeletons, Sources } from '../../components/bits.tsx';
 import { useToast } from '../../components/Toast.tsx';
-import { DetectionFigures, DetectionMeta, DetectionTitle, useRefreshAfterReview } from './DetectionBits.tsx';
+import { DetectionFigures, DetectionMeta } from '../../components/RoundBits.tsx';
+import { DetectionFlag, DetectionTitle, detectionCountry, useRefreshAfterReview } from './DetectionBits.tsx';
 import { hqOf } from '../public/shared.tsx';
+import { COUNTRY_NAMES, countryCode, storedCountryName } from '../../lib/geo.ts';
+import { compactName, sameNameCompany } from '../../lib/match.ts';
 
-export const useAdminCompanies = () => useQuery({ queryKey: ['admin', 'companies'], queryFn: fetchCompanies });
+/** Every company with its private columns. Only for the signed-in admin: pass false to skip the request. */
+export const useAdminCompanies = (enabled = true) => useQuery({ queryKey: ['admin', 'companies'], queryFn: fetchCompanies, enabled });
 
 export default function Approve() {
   const { id = '' } = useParams();
@@ -30,7 +34,7 @@ export default function Approve() {
         {detection.isLoading && <Skeletons n={2} height={160} />}
         {detection.data === null && <div className="empty-box">{L.notFound}</div>}
         {d && d.status !== STATUSES.pending && <div className="empty-box">{L.alreadyReviewed} ({d.status})</div>}
-        {d && d.status === STATUSES.pending && <ApproveFlow key={d.id} d={d} companies={companies.data ?? []} />}
+        {d && d.status === STATUSES.pending && !companies.isLoading && <ApproveFlow key={d.id} d={d} companies={companies.data ?? []} />}
       </div>
     </main>
   );
@@ -54,13 +58,16 @@ function ApproveFlow({ d, companies }: { d: DetectionWithSources; companies: Com
   const [editing, setEditing] = useState(false);
   const [aiOpen, setAiOpen] = useState(false);
   // Step 2: company choice
-  const [mode, setMode] = useState<Mode>(d.company_id ? 'existing' : null);
-  const [companyId, setCompanyId] = useState<string | null>(d.company_id);
+  // Not linked, but a company you follow has the same name written differently
+  // ("Black Forest Labs" / "BlackForestLabs"): choose it to begin with.
+  const [same] = useState(() => (d.company_id ? null : sameNameCompany(d.company_name, companies)));
+  const [mode, setMode] = useState<Mode>(d.company_id || same ? 'existing' : null);
+  const [companyId, setCompanyId] = useState<string | null>(d.company_id ?? same?.id ?? null);
   const [changing, setChanging] = useState(false);
   const [search, setSearch] = useState('');
   const [newCo, setNewCo] = useState<NewCo>({
     name: d.company_name ?? '', secteur: d.sector_detected ?? '', stade: roundToStage(d.round_type) ?? '',
-    modele_de_revenue: '', marche_cible: '', hq_city: '', hq_country: '', website: '',
+    modele_de_revenue: '', marche_cible: '', hq_city: '', hq_country: storedCountryName(detectionCountry(d).code ?? ''), website: '',
   });
   // Step 3: ticks
   const [ticks, setTicks] = useState<Record<string, boolean>>({});
@@ -89,9 +96,9 @@ function ApproveFlow({ d, companies }: { d: DetectionWithSources; companies: Com
   const fieldLabel = (f: Suggestion['field']) => ({ investor: L.f_investor, stade: L.f_stade, valuation: L.f_valuation, funding_total: L.f_funding_total, secteur: L.f_secteur })[f];
 
   const results = useMemo(() => {
-    const q = norm(search);
+    const q = norm(search), k = compactName(search);
     return companies
-      .filter((c) => !q || [c.name, ...(c.aliases || [])].some((n) => norm(n).includes(q)))
+      .filter((c) => !q || [c.name, ...(c.aliases || [])].some((n) => norm(n).includes(q) || (!!k && compactName(n).includes(k))))
       .slice(0, 8);
   }, [companies, search]);
 
@@ -153,7 +160,7 @@ function ApproveFlow({ d, companies }: { d: DetectionWithSources; companies: Com
     <>
       <div>
         <div className="kicker">{L.approveTitle}</div>
-        <h1 style={{ margin: '8px 0 0', font: '600 36px var(--sans)', letterSpacing: '-.025em' }}>{d.company_name}</h1>
+        <h1 style={{ margin: '8px 0 0', font: '600 36px var(--sans)', letterSpacing: '-.025em' }}><DetectionFlag d={d} /> {d.company_name}</h1>
       </div>
 
       <div className="stepper">
@@ -175,6 +182,15 @@ function ApproveFlow({ d, companies }: { d: DetectionWithSources; companies: Com
                 setEditing(false);
                 if (patch) {
                   setUseVal(patch.valuation_amount != null);
+                  // Carry the corrections into the "Create a new company" form,
+                  // which was pre-filled before they were made.
+                  setNewCo((c) => ({
+                    ...c,
+                    name: patch.company_name ?? '',
+                    secteur: patch.sector_detected ?? '',
+                    stade: roundToStage(patch.round_type) ?? '',
+                    hq_country: patch.country_detected ?? c.hq_country,
+                  }));
                   qc.invalidateQueries({ queryKey: ['detection', d.id] });
                   qc.invalidateQueries({ queryKey: ['queue'] });
                   toast(L.saved);
@@ -207,7 +223,8 @@ function ApproveFlow({ d, companies }: { d: DetectionWithSources; companies: Com
             <div className="chosen">
               <div className="stack" style={{ gap: 6, minWidth: 0 }}>
                 <span className="label accent">{L.linkedTo}</span>
-                <span style={{ font: '600 20px var(--sans)' }}>{chosenName}</span>
+                <span style={{ font: '600 20px var(--sans)' }}><Flag code={countryCode(chosen?.hq_country)} /> {chosenName}</span>
+                {same && same.id === companyId && <span className="mono" style={{ fontSize: 12, color: 'var(--warn)' }}>{L.sameName}</span>}
                 {chosen && <span className="mono muted" style={{ fontSize: 12 }}>{chosen.stade || '—'} · {hqOf(chosen)} · {L.val} {fig(chosen, 'valuation', lang).txt}</span>}
               </div>
               <button className="btn btn-outline" style={{ marginLeft: 'auto', fontSize: 11, padding: '8px 12px' }} onClick={() => { setChanging(true); setMode('existing'); }}>{L.change}</button>
@@ -229,6 +246,7 @@ function ApproveFlow({ d, companies }: { d: DetectionWithSources; companies: Com
                   {results.map((c) => (
                     <button key={c.id} className={'co-result' + (c.id === companyId ? ' on' : '')} onClick={() => pickCompany(c.id)}>
                       <span>{c.id === companyId ? '●' : '○'}</span>
+                      <Flag code={countryCode(c.hq_country)} slot />
                       <span className="n">{c.name}</span>
                       <span className="m">{[c.stade, hqOf(c)].filter(Boolean).join(' · ')}</span>
                       <span className="a">{c.aliases?.length ? 'aka ' + c.aliases.join(', ') : ''}</span>
@@ -244,7 +262,8 @@ function ApproveFlow({ d, companies }: { d: DetectionWithSources; companies: Com
                   <Field label={L.revenueModel}><Options value={newCo.modele_de_revenue} options={MODELS} onChange={(v) => setNewCo({ ...newCo, modele_de_revenue: v })} /></Field>
                   <Field label={L.targetMarket}><Options value={newCo.marche_cible} options={MARKETS} onChange={(v) => setNewCo({ ...newCo, marche_cible: v })} /></Field>
                   <Field label={L.city}><input className="input" value={newCo.hq_city} onChange={(e) => setNewCo({ ...newCo, hq_city: e.target.value })} /></Field>
-                  <Field label={L.countryL}><input className="input" value={newCo.hq_country} onChange={(e) => setNewCo({ ...newCo, hq_country: e.target.value })} /></Field>
+                  <Field label={L.countryL}><input className="input" list="country-names" value={newCo.hq_country} onChange={(e) => setNewCo({ ...newCo, hq_country: e.target.value })} /></Field>
+                  <datalist id="country-names">{COUNTRY_NAMES.map((n) => <option key={n} value={n} />)}</datalist>
                   <Field label={L.website}><input className="input" value={newCo.website} placeholder="https://" onChange={(e) => setNewCo({ ...newCo, website: e.target.value })} /></Field>
                 </div>
               )}
@@ -357,8 +376,10 @@ function EditDetection({ d, onDone }: { d: DetectionWithSources; onDone: (patch:
     amount: d.amount?.toString() ?? '', currency: d.currency ?? '',
     valuation_amount: d.valuation_amount?.toString() ?? '', valuation_currency: d.valuation_currency ?? '',
     investors: d.investors.join(', '), sector_detected: d.sector_detected ?? '', summary: d.summary ?? '',
+    country_detected: d.country_detected ?? '',
   });
   const [error, setError] = useState<string | null>(null);
+  const hasCountry = 'country_detected' in d; // the column exists (supabase/changes/002)
   const set = (k: keyof typeof f) => (v: string) => setF({ ...f, [k]: v });
 
   const save = useMutation({
@@ -378,6 +399,7 @@ function EditDetection({ d, onDone }: { d: DetectionWithSources; onDone: (patch:
         sector_detected: blankToNull(f.sector_detected),
         summary: blankToNull(f.summary),
       };
+      if (hasCountry) patch.country_detected = blankToNull(f.country_detected);
       await updateDetection(d.id, patch);
       return patch;
     },
@@ -396,6 +418,12 @@ function EditDetection({ d, onDone }: { d: DetectionWithSources; onDone: (patch:
       <Field label={L.currency}><Options value={f.valuation_currency} options={CURRENCIES} onChange={set('valuation_currency')} /></Field>
       <Field label={L.investors} full><input className="input" value={f.investors} onChange={(e) => set('investors')(e.target.value)} /></Field>
       <Field label={L.sector} full><input className="input" value={f.sector_detected} onChange={(e) => set('sector_detected')(e.target.value)} /></Field>
+      {hasCountry && (
+        <Field label={L.country} full>
+          <input className="input" list="country-names-d" value={f.country_detected} onChange={(e) => set('country_detected')(e.target.value)} />
+          <datalist id="country-names-d">{COUNTRY_NAMES.map((n) => <option key={n} value={n} />)}</datalist>
+        </Field>
+      )}
       <Field label={L.summary} full><textarea className="textarea" rows={3} value={f.summary} onChange={(e) => set('summary')(e.target.value)} /></Field>
       <ErrorBox error={error} style={{ gridColumn: '1 / -1', fontSize: 12, padding: '9px 12px' }} />
       <div className="row-c" style={{ gridColumn: '1 / -1' }}>

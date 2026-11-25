@@ -1,30 +1,23 @@
 import { useState } from 'react';
-import { Link, useNavigate, useParams } from 'react-router-dom';
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { Link, useNavigate } from 'react-router-dom';
+import { useMutation, useQueryClient } from '@tanstack/react-query';
+import { COUNTRY_NAMES } from '../../lib/geo.ts';
 import { useLang } from '../../lib/i18n.tsx';
-import { blankToNull, dateL, fig, money, splitList, stageColor, toNumberOrNull } from '../../lib/format.ts';
+import { blankToNull, fig, splitList, toNumberOrNull } from '../../lib/format.ts';
 import { CURRENCIES, ETATS, MARKETS, MODELS, STAGES, type Company, type FigurePrefix } from '../../lib/types.ts';
-import { fetchApprovedRoundsOf, fetchCompany, insertCompany, updateCompany, type CompanyPatch } from '../../lib/api.ts';
-import { Check, ErrorBox, Field, Skeletons, Sources } from '../../components/bits.tsx';
+import { insertCompany, updateCompany, type CompanyPatch } from '../../lib/api.ts';
+import { Check, ErrorBox, Field } from '../../components/bits.tsx';
+import { CompanyPath } from '../../components/CompanyPath.tsx';
 import { useToast } from '../../components/Toast.tsx';
 import { Options } from './Approve.tsx';
 
-/** /admin/companies/:id edits a company; /admin/companies/new creates one. */
-export default function CompanyEditor() {
-  const { id = 'new' } = useParams();
-  const { L } = useLang();
-  const isNew = id === 'new';
-  const company = useQuery({ queryKey: ['admin', 'company', id], queryFn: () => fetchCompany(id), enabled: !isNew });
-
+/** /companies/new (signed in only): a blank company form. Saving opens the new company's page. */
+export default function NewCompany() {
   return (
     <main className="page">
       <div className="wrap w-1180 stack" style={{ paddingTop: 36, paddingBottom: 80, gap: 24 }}>
-        <Link to="/admin/companies" className="btn-ghost back">← {L.acTitle}</Link>
-        <ErrorBox error={company.error} />
-        {!isNew && company.isLoading && <Skeletons n={3} height={140} />}
-        {!isNew && company.data === null && <div className="empty-box">{L.notFound}</div>}
-        {isNew && <Editor key="new" company={null} />}
-        {!isNew && company.data && <Editor key={company.data.id + company.data.updated_at} company={company.data} />}
+        <CompanyPath company={null} />
+        <Editor company={null} onDone={() => undefined} />
       </div>
     </main>
   );
@@ -58,7 +51,8 @@ function toDraft(c: Company | null): Draft {
   return D;
 }
 
-function Editor({ company }: { company: Company | null }) {
+/** The company form: creates a company, or edits one (onDone = back to reading). */
+export function Editor({ company, onDone }: { company: Company | null; onDone: () => void }) {
   const { L, lang } = useLang();
   const navigate = useNavigate();
   const toast = useToast();
@@ -67,12 +61,6 @@ function Editor({ company }: { company: Company | null }) {
   const str = (k: string) => D[k] as string;
   const set = (k: string, v: string | boolean | string[]) => setD((d) => ({ ...d, [k]: v }));
   const input = (k: string) => ({ value: str(k), onChange: (e: { target: { value: string } }) => set(k, e.target.value) });
-
-  const rounds = useQuery({
-    queryKey: ['admin', 'companyRounds', company?.id],
-    queryFn: () => fetchApprovedRoundsOf(company!.id),
-    enabled: !!company,
-  });
 
   const save = useMutation({
     mutationFn: async () => {
@@ -104,7 +92,8 @@ function Editor({ company }: { company: Company | null }) {
     onSuccess: async (id) => {
       toast(company ? L.saved : L.created);
       await Promise.all([qc.invalidateQueries({ queryKey: ['admin'] }), qc.invalidateQueries({ queryKey: ['pub'] }), qc.invalidateQueries({ queryKey: ['queue'] })]);
-      if (!company) navigate(`/admin/companies/${id}`, { replace: true });
+      if (company) onDone();
+      else navigate(`/companies/${id}`, { replace: true });
     },
   });
 
@@ -113,7 +102,9 @@ function Editor({ company }: { company: Company | null }) {
       <div className="row-c" style={{ gap: 14 }}>
         <h1 style={{ font: '600 36px var(--sans)', letterSpacing: '-.025em' }}>{str('name') || company?.name || L.newCompanyTitle}</h1>
         <div style={{ flex: 1 }} />
-        <Link to="/admin/companies" className="btn btn-outline" style={{ color: 'var(--muted)', padding: '10px 16px' }}>{L.cancel}</Link>
+        {company
+          ? <button className="btn btn-outline" style={{ color: 'var(--muted)', padding: '10px 16px' }} disabled={save.isPending} onClick={onDone}>{L.cancel}</button>
+          : <Link to="/companies" className="btn btn-outline" style={{ color: 'var(--muted)', padding: '10px 16px' }}>{L.cancel}</Link>}
         <button className="btn btn-primary" style={{ padding: '11px 20px' }} disabled={save.isPending} onClick={() => save.mutate()}>
           {save.isPending ? L.saving : L.save}
         </button>
@@ -130,7 +121,10 @@ function Editor({ company }: { company: Company | null }) {
           <Field label={L.revenueModel}><Options value={str('modele_de_revenue')} options={MODELS} onChange={(v) => set('modele_de_revenue', v)} /></Field>
           <Field label={L.targetMarket}><Options value={str('marche_cible')} options={MARKETS} onChange={(v) => set('marche_cible', v)} /></Field>
           <Field label={L.city}><input className="input" {...input('hq_city')} /></Field>
-          <Field label={L.countryL}><input className="input" {...input('hq_country')} /></Field>
+          <Field label={L.countryL}>
+            <input className="input" list="country-names" {...input('hq_country')} />
+            <datalist id="country-names">{COUNTRY_NAMES.map((n) => <option key={n} value={n} />)}</datalist>
+          </Field>
           <Field label={L.website}><input className="input" placeholder="https://" {...input('website')} /></Field>
         </div>
       </section>
@@ -189,32 +183,6 @@ function Editor({ company }: { company: Company | null }) {
           <Field label={L.lastCheck}><input className="input" type="date" style={{ fontSize: 12, padding: '7px 9px' }} {...input('date_derniere_verif')} /></Field>
         </div>
       </section>
-
-      {company && (
-        <section className="stack" style={{ gap: 12 }}>
-          <h2 style={{ font: '600 22px var(--sans)' }}>{L.approvedRounds}</h2>
-          <ErrorBox error={rounds.error} />
-          {rounds.data && rounds.data.length === 0 && <div className="mono muted" style={{ fontSize: 13 }}>{L.noRounds}</div>}
-          {rounds.data && rounds.data.length > 0 && (
-            <div className="list-1px">
-              {rounds.data.map((d) => (
-                <div key={d.id} style={{ background: 'var(--bg)', padding: '16px 20px', display: 'flex', flexDirection: 'column', gap: 7 }}>
-                  <div className="row">
-                    <span className="mono muted" style={{ fontSize: 12 }}>{dateL(d.announced_on, lang)}</span>
-                    <span className="mono" style={{ font: '600 12px var(--mono)', color: stageColor(d.round_type) }}>{d.round_type}</span>
-                    <span className="mono" style={{ font: '600 16px var(--mono)' }}>{money(d.amount, d.currency, lang) || L.nd}</span>
-                    {d.valuation_amount != null && <span className="d-val">{L.valuationAt} {money(d.valuation_amount, d.valuation_currency, lang)}</span>}
-                    <span className="mono faint" style={{ marginLeft: 'auto', fontSize: 10 }}>{L.origin}: {d.origin}</span>
-                  </div>
-                  {d.summary && <div style={{ font: '400 13px/1.5 var(--sans)', color: 'var(--text-body)' }}>{d.summary}</div>}
-                  {d.review_note && <div className="mono muted" style={{ fontSize: 12 }}>{L.noteL}: {d.review_note}</div>}
-                  <Sources list={d.detection_sources} small />
-                </div>
-              ))}
-            </div>
-          )}
-        </section>
-      )}
     </>
   );
 }
