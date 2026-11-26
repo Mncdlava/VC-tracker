@@ -623,7 +623,8 @@ def is_recent(entry, now):
 # checks: it checks that what comes back really is a feed, so a block becomes a
 # clear error instead of a silent loss.
 FEED_REQUEST_HEADERS = {
-    "User-Agent": "NumDeal feed reader (personal project; reads public RSS feeds twice a day)",
+    # The same identity as before (feedparser's), with the project name in front.
+    "User-Agent": "NumDeal/1.0 feedparser/6.0.12 +https://github.com/kurtmckee/feedparser/",
     "Accept": "application/rss+xml, application/atom+xml, application/xml;q=0.9, text/xml;q=0.8, */*;q=0.5",
 }
 
