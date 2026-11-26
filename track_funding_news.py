@@ -3,6 +3,7 @@ import json
 import os
 import re
 import socket
+import sys
 import threading
 import time
 from datetime import datetime, timedelta, timezone
@@ -35,7 +36,11 @@ FEED_HEALTH_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fee
 # 24h window happened to catch anything - a quiet day is normal, a feed whose
 # most recent post is from 2024 is not.
 FEED_STALE_AFTER_DAYS = 30
-LOOKBACK_HOURS = 24
+# 48h, not 24h: GitHub often starts the scheduled runs many hours late (seen:
+# up to 18h), and an article older than the window is never looked at again.
+# Articles already handled are skipped through seen_articles.json, so the
+# longer window costs nothing.
+LOOKBACK_HOURS = 48
 PRUNE_AFTER_DAYS = 30
 DEDUP_LOOKBACK_DAYS = 7
 
@@ -612,6 +617,32 @@ def is_recent(entry, now):
     return now - published_at <= timedelta(hours=LOOKBACK_HOURS)
 
 
+# Several news sites sit behind Cloudflare, which from late October 2026 began
+# answering GitHub's servers with a "checking your browser" web page instead of
+# the feed when the request announced itself as a script (feedparser's default
+# identity). Asking like a normal feed reader, and checking that what comes back
+# really is a feed, turns that silent loss into a clear error.
+FEED_REQUEST_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/130.0 Safari/537.36"
+    ),
+    "Accept": "application/rss+xml, application/atom+xml, application/xml;q=0.9, text/xml;q=0.8, */*;q=0.5",
+    "Accept-Language": "en-GB,en;q=0.9,fr;q=0.8",
+}
+
+
+def fetch_feed(feed_url):
+    """The feed's raw content. Raises with the start of the answer when the
+    site sent back something other than a feed (an error or a bot-check page)."""
+    response = requests.get(feed_url, headers=FEED_REQUEST_HEADERS, timeout=30)
+    head = response.content[:600].lstrip().lower()
+    if response.status_code != 200 or not (head.startswith(b"<?xml") or head.startswith(b"<rss") or head.startswith(b"<feed")):
+        preview = re.sub(r"\s+", " ", response.text[:300])
+        raise RuntimeError(f"HTTP {response.status_code}, not a feed: {preview!r}")
+    return response.content
+
+
 def find_new_articles(seen):
     """Collect new articles, and per-feed stats for health tracking.
 
@@ -627,7 +658,7 @@ def find_new_articles(seen):
 
     for feed_url in FEEDS:
         try:
-            parsed = feedparser.parse(feed_url)
+            parsed = feedparser.parse(fetch_feed(feed_url))
             if parsed.bozo and not parsed.entries:
                 raise parsed.bozo_exception
         except Exception as exc:
@@ -871,6 +902,8 @@ def main():
         if succeeded and not args.dry_run:
             seen[entry.link] = datetime.now(timezone.utc).isoformat()
 
+    unreadable = [url for url, stats in feed_stats.items() if not stats["ok"]]
+
     if args.dry_run:
         print("(dry run - seen_articles.json was not updated)")
     else:
@@ -883,6 +916,13 @@ def main():
         f"{duplicate_count} merged into existing entries as duplicates, "
         f"{skipped_count} skipped as non-funding by Claude, {error_count} errors."
     )
+
+    # A feed that could not be read makes the run fail (red on GitHub, with an
+    # email), after everything readable has been processed. Before this, a
+    # blocked feed only printed a warning and runs stayed green for weeks.
+    if unreadable:
+        print(f"\nFAILED: {len(unreadable)} feed(s) could not be read: {', '.join(unreadable)}")
+        sys.exit(1)
 
 
 if __name__ == "__main__":
