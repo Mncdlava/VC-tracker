@@ -617,18 +617,14 @@ def is_recent(entry, now):
     return now - published_at <= timedelta(hours=LOOKBACK_HOURS)
 
 
-# Several news sites sit behind Cloudflare, which from late October 2026 began
-# answering GitHub's servers with a "checking your browser" web page instead of
-# the feed when the request announced itself as a script (feedparser's default
-# identity). Asking like a normal feed reader, and checking that what comes back
-# really is a feed, turns that silent loss into a clear error.
+# Several news sites sit behind Cloudflare, which since late October 2026 answers
+# GitHub's servers with a "Just a moment..." browser check (HTTP 403) instead of
+# the feed. The scraper names itself honestly and does not try to get past such
+# checks: it checks that what comes back really is a feed, so a block becomes a
+# clear error instead of a silent loss.
 FEED_REQUEST_HEADERS = {
-    "User-Agent": (
-        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
-        "(KHTML, like Gecko) Chrome/130.0 Safari/537.36"
-    ),
+    "User-Agent": "NumDeal feed reader (personal project; reads public RSS feeds twice a day)",
     "Accept": "application/rss+xml, application/atom+xml, application/xml;q=0.9, text/xml;q=0.8, */*;q=0.5",
-    "Accept-Language": "en-GB,en;q=0.9,fr;q=0.8",
 }
 
 
